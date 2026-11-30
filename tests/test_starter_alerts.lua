@@ -41,19 +41,7 @@ function TestStarterAlerts:setUp()
     PluginPermissions = { httpAccess = 1, trackingAccess = 2, chatAccess = 3 }
     prettyui = nil
     id = {
-        Sprite = {
-            RS3_ICON_CHECK_MARK_24PX_0 = 17127,
-            ICON_STAR_FILL = 12764,
-            COINS = 431,
-            EXCLAMATION_MARK = 937,
-            RS3_ICON_BOSS_COLLECTION_LOG_0 = 15064,
-            ICON_RIBBON_QUESTS_INACTIVE = 6953,
-            RS3_ICON_LEAGUES_TASK_LEVEL_1_ACTIVE = 35246,
-            RS3_ICON_LEAGUES_TASK_LEVEL_2_ACTIVE = 35247,
-            RS3_ICON_LEAGUES_TASK_LEVEL_3_ACTIVE = 35248,
-            RS3_ICON_LEAGUES_TASK_LEVEL_4_ACTIVE = 35249,
-            RS3_ICON_LEAGUES_TASK_LEVEL_5_ACTIVE = 35250,
-        },
+        Sprite = require("sprite_ids").copy(),
         Component = {},
         Sound = {
             TOWN_CRIER_BELL_RING_1 = 3964,

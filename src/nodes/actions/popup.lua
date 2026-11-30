@@ -1,5 +1,6 @@
 local Color = require("src/ui/color")
 local Theme = require("src/ui/theme")
+local NotificationIcons = require("src/notification_icons")
 
 local Popup = {}
 
@@ -101,26 +102,8 @@ local function leaguesTheme(name, label, prefix, frame, layout)
     })
 end
 
---- Curated notification-icon dropdown ----------------------------------------------------
--- nil = no icon. Values are cache sprite ids from the client `id` global.
-Popup.ICONS = {
-    { value = nil, label = "None" },
-    { value = id.Sprite.RS3_ICON_CHECK_MARK_24PX_0, label = "Checkmark" },
-    { value = id.Sprite.ICON_STAR_FILL, label = "Star" },
-    { value = id.Sprite.COINS, label = "Coins" },
-    { value = id.Sprite.EXCLAMATION_MARK, label = "Exclamation" },
-    { value = id.Sprite.RS3_ICON_BOSS_COLLECTION_LOG_0, label = "Collection Log" },
-    { value = id.Sprite.ICON_RIBBON_QUESTS_INACTIVE, label = "Quest" },
-    { value = id.Sprite.RS3_ICON_LEAGUES_TASK_LEVEL_1_ACTIVE, label = "Easy Task" },
-    { value = id.Sprite.RS3_ICON_LEAGUES_TASK_LEVEL_2_ACTIVE, label = "Medium Task" },
-    { value = id.Sprite.RS3_ICON_LEAGUES_TASK_LEVEL_3_ACTIVE, label = "Hard Task" },
-    { value = id.Sprite.RS3_ICON_LEAGUES_TASK_LEVEL_4_ACTIVE, label = "Elite Task" },
-    { value = id.Sprite.RS3_ICON_LEAGUES_TASK_LEVEL_5_ACTIVE, label = "Master Task" },
-}
-
-
 function Popup.IconChoices()
-    return Popup.ICONS
+    return NotificationIcons.Choices()
 end
 
 --- Draw (client-only; untested under the standalone harness) -----------------------------
@@ -461,9 +444,10 @@ local function drawParchment(canvas, opts, theme, alpha, x, y)
     local textX = x + 16
     if opts.icon ~= nil and canvas.AddSprite ~= nil then
         local iconSize = 40
+        local iconX, iconY, iconW, iconH = NotificationIcons.Fit(opts.icon,
+            x + 12, y + (BANNER_H - iconSize) * 0.5, iconSize, iconSize)
         pcall(function()
-            canvas:AddSprite(x + 12, y + (BANNER_H - iconSize) * 0.5, iconSize, iconSize,
-                opts.icon, white)
+            canvas:AddSprite(iconX, iconY, iconW, iconH, opts.icon, white)
         end)
         textX = x + 12 + iconSize + 12
     end
@@ -604,8 +588,9 @@ local function drawLeagues(canvas, opts, theme, alpha)
 
     frame.icon.hidden = not hasIcon
     if hasIcon then
-        placeSprite(frame.icon, contentX + (contentW - ICON_SIZE) * 0.5, cursor, ICON_SIZE, ICON_SIZE,
-            nil, alpha)
+        local slotX = contentX + (contentW - ICON_SIZE) * 0.5
+        local iconX, iconY, iconW, iconH = NotificationIcons.Fit(opts.icon, slotX, cursor, ICON_SIZE, ICON_SIZE)
+        placeSprite(frame.icon, iconX, iconY, iconW, iconH, nil, alpha)
         frame.icon.spriteID = opts.icon
         frame.icon.isTiling = false
         cursor = cursor + ICON_SIZE + 8

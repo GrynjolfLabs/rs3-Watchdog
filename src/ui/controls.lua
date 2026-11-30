@@ -6,6 +6,7 @@ local ModeControl    = require("src/ui/controls/mode")
 local NumberField    = require("src/ui/widgets/number_field")
 local TextField      = require("src/ui/widgets/text_field")
 local ControlKinds   = require("src/ui/control_kinds")
+local NotificationIcons = require("src/notification_icons")
 
 local Controls = {}
 
@@ -113,47 +114,7 @@ Controls.Register("color", { widget = "swatch" })
 
 Controls.Register("toastIcon", {
     widget = "enum",
-    choices = {
-        { value = nil,   label = "None" },
-        { value = 17127, label = "Tick / checkmark" },
-        { value = 21747, label = "Green checkmark" },
-        { value = 12764, label = "Star (filled)" },
-        { value = 431,   label = "Coins" },
-        { value = 937,   label = "Exclamation / alert" },
-        { value = 6953,  label = "Quest (ribbon)" },
-        { value = 15064, label = "Collection log" },
-        { value = 4586,  label = "Skill (Agility)" },
-        { value = 4587,  label = "Skill (Archeology)" },
-        { value = 4588,  label = "Skill (Attack)" },
-        { value = 4589,  label = "Skill (Constitution)" },
-        { value = 4590,  label = "Skill (Construction)" },
-        { value = 4591,  label = "Skill (Cooking)" },
-        { value = 4592,  label = "Skill (Crafting)" },
-        { value = 6895,  label = "Skill (Defence)" },
-        { value = 6896,  label = "Skill (Divination)" },
-        { value = 6899,  label = "Skill (Dungeoneering)" },
-        { value = 6901,  label = "Skill (Farming)" },
-        { value = 6902,  label = "Skill (Firemaking)" },
-        { value = 6903,  label = "Skill (Fishing)" },
-        { value = 6904,  label = "Skill (Fletching)" },
-        { value = 6905,  label = "Skill (Herblore)" },
-        { value = 6906,  label = "Skill (Hunter)" },
-        { value = 6907,  label = "Skill (Invention)" },
-        { value = 6908,  label = "Skill (Magic)" },
-        { value = 6909,  label = "Skill (Mining)" },
-        { value = 6910,  label = "Skill (Necromancy)" },
-        { value = 6911,  label = "Skill (Prayer)" },
-        { value = 6912,  label = "Skill (Ranged)" },
-        { value = 6914,  label = "Skill (Runecrafting)" },
-        { value = 6915,  label = "Skill (Slayer)" },
-        { value = 6916,  label = "Skill (Smithing)" },
-        { value = 6917,  label = "Skill (Strength)" },
-        { value = 6918,  label = "Skill (Summoning)" },
-        { value = 6919,  label = "Skill (Thieving)" },
-        { value = 6920,  label = "Skill (Woodcutting)" },
-        { value = 24429,  label = "Total level" },
-        { value = 10432,  label = "Hourglass" },
-    },
+    choices = NotificationIcons.Choices(),
 })
 
 return Controls

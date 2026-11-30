@@ -1,6 +1,7 @@
 local Util = require("src/util")
 local Theme = require("src/ui/theme")
 local HubLayers = require("src/ui/hub_layers")
+local NotificationIcons = require("src/notification_icons")
 
 local function callOrLog(context, fn, ...)
     return Util.CallOrLog("toast", context, fn, ...)
@@ -224,11 +225,12 @@ function Toast:_drawHandle(canvas, handle)
 
     local textX = x + Theme.TOAST_ACCENT_W + Theme.TOAST_PAD_X
     if state.icon ~= nil then
-        local iconY = y + (h - Theme.TOAST_ICON_SIZE) * 0.5
+        local iconX, iconY, iconW, iconH = NotificationIcons.Fit(state.icon, textX,
+            y + (h - Theme.TOAST_ICON_SIZE) * 0.5, Theme.TOAST_ICON_SIZE, Theme.TOAST_ICON_SIZE)
         -- AddSprite's colour arg is a Uint RGBA, not a Vector4 (see
         -- docs/research/popup-frame-sprites.md); untinted white, like InfoBox.
-        canvas:AddSprite(textX, iconY, Theme.TOAST_ICON_SIZE, Theme.TOAST_ICON_SIZE, state.icon,
-            0xFFFFFFFF)
+        -- Text keeps the square slot, not the fitted bitmap.
+        canvas:AddSprite(iconX, iconY, iconW, iconH, state.icon, 0xFFFFFFFF)
         textX = textX + Theme.TOAST_ICON_SIZE + Theme.TOAST_PAD_X
     end
 

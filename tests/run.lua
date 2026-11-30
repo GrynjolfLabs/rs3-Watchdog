@@ -43,6 +43,13 @@ if type(log) ~= "function" then
     function log() end
 end
 
+-- controls.lua builds the shared icon list on load. Install the sprite ids
+-- for that build, then drop the global so test files can stub id themselves.
+id = {}
+require("sprite_ids").install(id)
+require("src/ui/controls")
+id = nil
+
 require("test_text")
 require("test_util")
 require("test_iface_scale")
@@ -113,6 +120,7 @@ require("test_color")
 require("test_color_popup")
 require("test_infobox")
 require("test_infobox_node")
+require("test_notification_icons")
 require("test_screen_marker_capture")
 require("test_screen_marker")
 require("test_object_marker_capture")

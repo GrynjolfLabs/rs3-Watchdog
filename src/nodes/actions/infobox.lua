@@ -1,21 +1,10 @@
 local InfoBox = require("src/ui/infobox")
+local NotificationIcons = require("src/notification_icons")
 
 local Node = {}
 
-Node.ICONS = {
-    { value = nil,   label = "None" },
-    { value = 17127, label = "Checkmark" },      -- id.Sprite.RS3_ICON_CHECK_MARK_24PX_0
-    { value = 12764, label = "Star" },           -- id.Sprite.ICON_STAR_FILL
-    { value = 431,   label = "Coins" },          -- id.Sprite.COINS
-    { value = 937,   label = "Exclamation" },    -- id.Sprite.EXCLAMATION_MARK
-    { value = 15064, label = "Collection Log" }, -- id.Sprite.RS3_ICON_BOSS_COLLECTION_LOG_0
-    { value = 6953,  label = "Quest" },          -- id.Sprite.ICON_RIBBON_QUESTS_INACTIVE
-    { value = 24773, label = "Hitpoints" },      -- id.Sprite.RS3_ICON_SKILL_HITPOINTS_24PX
-    { value = 24776, label = "Prayer" },         -- id.Sprite.RS3_ICON_SKILL_PRAYER_24PX
-}
-
 function Node.IconChoices()
-    return Node.ICONS
+    return NotificationIcons.Choices()
 end
 
 ---@param registry LibNodeGraph.Registry
