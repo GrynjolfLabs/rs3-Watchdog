@@ -145,7 +145,7 @@ end
 -- 0xRRGGBBAA red. Matches the restricted title in hub_layers.lua.
 local RESTRICTED_RGBA = 255 * 0x1000000 + 48 * 0x10000 + 48 * 0x100 + 255
 local TEXT_RGBA = 220 * 0x1000000 + 222 * 0x10000 + 230 * 0x100 + 255
-local RESTRICTED_DETAIL = "In a restricted area, Watchdog will not trigger Spawn, Game Message, or Location triggers."
+local RESTRICTED_DETAIL = "In a restricted area, Watchdog will not trigger NPC spawns, Game Message, or Location triggers."
 
 function TestContentLayer:assertRestrictedLine(line)
     luaunit.assertEquals(line.content, "In Restricted Area")
@@ -433,7 +433,7 @@ function TestContentLayer:testSettingsLayerDoesNotShowRestricted()
     luaunit.assertEquals(contents, {
         "Manager key",
         "Restricted areas",
-        "While you are in a restricted area, Watchdog will not trigger Spawn, Game Message, or Location triggers.",
+        "While you are in a restricted area, Watchdog will not trigger NPC spawns, Game Message, or Location triggers.",
         "Chat permission: granted",
         "Tracking permission: granted",
     })
