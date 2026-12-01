@@ -4,6 +4,7 @@
 local Store = require("src/store")
 local Presets = require("src/presets")
 local DropDismissOn = require("src/drop_dismiss_on")
+local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
 local ControlKinds = require("src/ui/control_kinds")
 local Text = require("src/text")
 local NumberField = require("src/ui/widgets/number_field")
@@ -211,6 +212,7 @@ function PresetCopy.InstantiateSnapshot(bucket, snapshot, registry, answers)
     -- before Deserialize fills Sticky false and drops a removed Dismiss On.
     if type(snapshot.graph) == "table" then
         snapshot.layout = DropDismissOn.Apply(snapshot.graph, snapshot.layout)
+        RewriteEntitySpawn.Apply(snapshot.graph, snapshot.variables)
     end
     return copyGraph(
         bucket, snapshot.name, snapshot.graph, snapshot.layout, snapshot.variables,

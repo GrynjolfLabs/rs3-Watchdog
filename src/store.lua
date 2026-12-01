@@ -17,6 +17,7 @@
 local Util = require("src/util")
 local Text = require("src/text")
 local DropDismissOn = require("src/drop_dismiss_on")
+local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
 local Compress = require("src/compress")
 
 local Store = {}
@@ -538,11 +539,13 @@ function Store.GetInfoBoxAnchor(doc)
     return a.x, a.y
 end
 
--- Dismiss On is read here, on the saved document, before RestoreAll deserializes.
--- A missing Sticky is still missing at this point; AddNode would fill it false.
+-- Dismiss On and a fixed Entity Spawn kind are read here, on the saved
+-- document, before RestoreAll deserializes. AddNode would fill a missing
+-- Sticky false and would drop a control whose pin is gone.
 ---@param entries Watchdog.Entry[]|nil
 local function migrateSavedGraphs(entries)
     DropDismissOn.ApplyEntries(entries)
+    RewriteEntitySpawn.ApplyEntries(entries)
 end
 
 -- A tag-only name would draw a blank row.
