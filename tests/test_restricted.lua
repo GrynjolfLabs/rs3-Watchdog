@@ -75,6 +75,16 @@ function TestRestricted:testEntitySpawnDoesNotFireWhileRestricted()
     luaunit.assertEquals(desc.displayName, "Entity Spawn")
     self:addEntitySpawn()
     self:pushNpc()
+    -- The saved node has one silence rule. A player and a ground item stay quiet too.
+    self.source:Push("PlayerEntityAdded", {
+        playerEntity = { displayName = "Zezima", coordGrid = { x = 3, z = 4, level = 1 } },
+    })
+    self.source:Push("ObjStackEntityAdded", {
+        objStackEntity = { coordGrid = { x = 5, z = 5, level = 0 } },
+        objType = { name = "Coins" },
+        count = 100,
+        isOwner = false,
+    })
     luaunit.assertEquals(self.spawned, 0)
 end
 
