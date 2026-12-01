@@ -540,8 +540,9 @@ function Store.GetInfoBoxAnchor(doc)
 end
 
 -- Dismiss On and a fixed Entity Spawn kind are read here, on the saved
--- document, before RestoreAll deserializes. AddNode would fill a missing
--- Sticky false and would drop a control whose pin is gone.
+-- document, before RestoreAll deserializes. A missing Sticky is still missing
+-- at this point; AddNode would fill it false, and it would drop a control
+-- whose pin is gone.
 ---@param entries Watchdog.Entry[]|nil
 local function migrateSavedGraphs(entries)
     DropDismissOn.ApplyEntries(entries)

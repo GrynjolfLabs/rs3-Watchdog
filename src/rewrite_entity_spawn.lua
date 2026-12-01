@@ -1,5 +1,5 @@
--- Rewrites a serialized Entity Spawn before the graph is built. The next
--- save stores the new type because this document is what gets saved.
+-- Rewrites a serialized graph before Graph:AddNode runs. AddNode drops a
+-- control whose pin is gone, so a fixed kind has to be read here.
 
 local RewriteEntitySpawn = {}
 
@@ -10,8 +10,6 @@ local TYPE_FOR_KIND = {
     object = "trigger.ground_item",
 }
 
--- Pins the destination still has. Kind and entityKind are on none of the
--- three. Mine only, count, and owned are kept only for Ground Item.
 local SHARED_PINS = {
     nameMatch = true,
     Spawned = true,
@@ -39,8 +37,6 @@ local KEPT_PINS = {
     ["trigger.ground_item"] = GROUND_PINS,
 }
 
--- A kind pin is wired when a connection lands on it. That wire wins over a
--- stored npc, player, or object, so the node is not rewritten.
 ---@param connections LibNodeGraph.SerializedConnection[]|nil
 ---@param nodeId integer
 ---@return boolean
@@ -123,6 +119,7 @@ function RewriteEntitySpawn.Apply(graph, variables)
             and type(node.controls) == "table"
         then
             local dest = nil
+            -- A wired kind can change at run time, so the stored value is left.
             if not kindIsWired(graph.connections, node.id) then
                 dest = TYPE_FOR_KIND[node.controls.kind]
             end

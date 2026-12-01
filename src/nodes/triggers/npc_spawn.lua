@@ -9,7 +9,6 @@ local NpcSpawn = {}
 ---@field name string|nil
 ---@field coordGrid CoordGrid|nil
 
--- Same RestrictedAreas answer Entity Spawn asks. Silence is this trigger's own rule.
 local function passesFilter(payload, node)
     if Util.PlayerIsRestricted() then
         return false

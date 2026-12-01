@@ -111,8 +111,6 @@ function EntitySpawn.Register(registry, runtime)
         category = "trigger",
         displayName = "Entity Spawn",
         description = "Fires when an NPC / player / object spawns or despawns near you",
-        -- Both Palette opens skip a hidden type. The node stays registered so a
-        -- saved graph can still load, edit, and copy it.
         hidden = true,
         pins = {
             { name = "kind", kind = "data", direction = "in", dataType = "entity_spawn.kind", default = "any" },

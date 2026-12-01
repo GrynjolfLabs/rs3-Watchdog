@@ -55,8 +55,7 @@ local function passesFilter(payload, node)
     return true
 end
 
--- A zero stack-count change has no transition, so the filter drops it. A larger
--- stack is Spawned. A smaller stack is Despawned.
+-- Zero stack-count delta => nil transition (filter rejects). Restock is Spawned.
 local function changedTransform(raw)
     local oldCount = raw ~= nil and raw.oldCount or 0
     local newCount = raw ~= nil and raw.newCount or 0

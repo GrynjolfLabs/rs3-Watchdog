@@ -8,7 +8,7 @@ local PlayerSpawn = {}
 ---@field name string|nil
 ---@field coordGrid CoordGrid|nil
 
--- A player arriving or leaving still Fires while Restricted, so this does not ask RestrictedAreas.
+-- Still Fires while Restricted, so this does not ask RestrictedAreas.
 local function passesFilter(payload, node)
     local name = payload ~= nil and payload.name or nil
     return Matcher.Test(node.GetControl("nameMatch"), name)

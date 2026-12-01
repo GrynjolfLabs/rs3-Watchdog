@@ -1,6 +1,5 @@
--- A saved Entity Spawn is rewritten before the graph is built. One function
--- owns the rules. The loaders call it; this suite does not re-prove them
--- once per loader.
+-- A saved Entity Spawn is rewritten through one function. The loaders call it;
+-- they do not each re-prove the matrix.
 
 local luaunit = require("luaunit")
 local Registry = require("registry")
@@ -100,8 +99,6 @@ function TestRewriteEntitySpawn:build(saved)
     return graph
 end
 
--- Kind npc, pin not wired. The caller's layout is not passed in: the node id
--- is what keeps the tile at x=120, y=40.
 function TestRewriteEntitySpawn:testUnwiredNpcBecomesNpcSpawnAndFiresTheNpc()
     local saved = {
         version = 1,
@@ -113,7 +110,6 @@ function TestRewriteEntitySpawn:testUnwiredNpcBecomesNpcSpawnAndFiresTheNpc()
             { fromNode = 4, fromPin = "Spawned", toNode = 5, toPin = "in" },
         },
     }
-    local layout = { { id = 4, x = 120, y = 40 } }
     local entity = { displayName = "Goblin", coordGrid = { x = 7, z = 8, level = 0 } }
 
     RewriteEntitySpawn.Apply(saved)
@@ -121,7 +117,6 @@ function TestRewriteEntitySpawn:testUnwiredNpcBecomesNpcSpawnAndFiresTheNpc()
     luaunit.assertEquals(saved.nodes[1].id, 4)
     luaunit.assertEquals(saved.nodes[1].type, "trigger.npc_spawn")
     luaunit.assertEquals(#saved.nodes, 2)
-    luaunit.assertEquals(layout, { { id = 4, x = 120, y = 40 } })
 
     local graph = self:build(saved)
     self.source:Push("NPCEntityAdded", { npcEntity = entity })
@@ -224,8 +219,6 @@ function TestRewriteEntitySpawn:testUnwiredObjectBecomesGroundItemAndFiresTheSta
     luaunit.assertEquals(self.counts.spawned, 1)
 end
 
--- Spawned, Despawned, name, Tile, entity, and the name match stay on node 4.
--- entityKind, Mine only, count, and owned do not exist on NPC Spawn.
 function TestRewriteEntitySpawn:testNpcRewriteKeepsSharedWiresAndDropsTheRest()
     local saved = {
         version = 1,
@@ -293,7 +286,6 @@ function TestRewriteEntitySpawn:testNpcRewriteKeepsSharedWiresAndDropsTheRest()
     luaunit.assertEquals(graph:GetLastValue(4, "coordGrid"), { x = 7, z = 8, level = 0 })
 end
 
--- Ground Item keeps Mine only, count, and owned. Kind and entityKind still go.
 function TestRewriteEntitySpawn:testGroundItemRewriteKeepsMineOnlyCountAndOwned()
     local saved = {
         version = 1,
@@ -355,7 +347,6 @@ function TestRewriteEntitySpawn:testGroundItemRewriteKeepsMineOnlyCountAndOwned(
     luaunit.assertEquals(graph:GetLastValue(4, "owned"), true)
 end
 
--- A mark is a node id plus a pin name. The list is filtered in the same pass.
 function TestRewriteEntitySpawn:testPresetMarkOnARemovedPinIsDroppedAndAKeptMarkStays()
     local saved = {
         version = 1,
@@ -397,8 +388,6 @@ function TestRewriteEntitySpawn:testPresetMarkOnARemovedPinIsDroppedAndAKeptMark
     })
 end
 
--- A wire into kind wins over a stored npc. The kind pin, entityKind, and
--- Mine only all stay, and the node still publishes entityKind.
 function TestRewriteEntitySpawn:testWiredKindStaysEntitySpawnEvenWhenNpcIsStored()
     local saved = {
         version = 1,
@@ -447,7 +436,6 @@ function TestRewriteEntitySpawn:testWiredKindStaysEntitySpawnEvenWhenNpcIsStored
     luaunit.assertEquals(graph:GetLastValue(4, "entityKind"), "npc")
 end
 
--- Any, a missing kind, and any other stored value are not frozen into one trigger.
 function TestRewriteEntitySpawn:testAnyMissingAndOtherKindsStayEntitySpawn()
     local saved = {
         version = 1,
@@ -500,8 +488,6 @@ function TestRewriteEntitySpawn:testAnyMissingAndOtherKindsStayEntitySpawn()
     luaunit.assertEquals(graph:GetLastValue(8, "owned"), false)
 end
 
--- One alert can hold an NPC node, a player node, a ground item, an Any, and
--- a wired kind. Each is rewritten or kept on its own.
 function TestRewriteEntitySpawn:testEachEntitySpawnIsJudgedOnItsOwn()
     local saved = {
         version = 1,
@@ -593,8 +579,6 @@ function TestRewriteEntitySpawn:testEntitySpawnIsHiddenAndLabelsTheTile()
     luaunit.assertEquals(nt.pins.coordGrid.label, "Tile")
 end
 
--- Bucket load and import share this walk. A nested alert is rewritten, and
--- the layout stays on the same node id. No variable list is passed.
 function TestRewriteEntitySpawn:testNestedAlertRewritesTheSavedGraph()
     local entries = {
         {
