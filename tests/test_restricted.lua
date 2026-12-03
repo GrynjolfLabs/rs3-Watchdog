@@ -1,5 +1,6 @@
--- Entity Spawn and the Game Message trigger do not fire while RestrictedAreas
--- reports Restricted. Real dispatcher, fake event source, fake global.
+-- NPC Spawn, a saved Entity Spawn, and the Game Message trigger do not fire
+-- while RestrictedAreas reports Restricted. Player Spawn still Fires.
+-- Real dispatcher, fake event source, fake global.
 -- IsRestricted() is the whole answer; this suite does not load that plugin.
 
 local luaunit = require("luaunit")
@@ -8,6 +9,8 @@ local Graph = require("graph")
 local Runtime = require("src/runtime")
 local newFakeEventSource = require("fake_event_source")
 local EntitySpawn = require("src/nodes/triggers/entity_spawn")
+local NpcSpawn = require("src/nodes/triggers/npc_spawn")
+local PlayerSpawn = require("src/nodes/triggers/player_spawn")
 local GameMessageTrigger = require("src/nodes/triggers/game_message")
 local PlayerChat = require("src/nodes/triggers/player_chat")
 local GameMessageAction = require("src/nodes/actions/game_message")
@@ -67,6 +70,74 @@ function TestRestricted:pushNpc()
     self.source:Push("NPCEntityAdded", {
         npcEntity = { displayName = "Goblin", coordGrid = { x = 1, z = 2, level = 0 } },
     })
+end
+
+function TestRestricted:addNpcSpawn()
+    NpcSpawn.Register(self.registry, self.runtime)
+    self.despawned = 0
+    local test = self
+    self.registry:RegisterNodeType("fixture.despawned", {
+        category = "action",
+        pins = { { name = "in", kind = "exec", direction = "in" } },
+        run = function() test.despawned = test.despawned + 1 end,
+    })
+    local id = self.graph:AddNode("trigger.npc_spawn", {})
+    self.graph:Connect(id, "Spawned", self.graph:AddNode("fixture.spawned"), "in")
+    self.graph:Connect(id, "Despawned", self.graph:AddNode("fixture.despawned"), "in")
+    return id
+end
+
+function TestRestricted:testNpcSpawnDoesNotFireWhileRestricted()
+    self:installAreas(true)
+    self:addNpcSpawn()
+    self:pushNpc()
+    self.source:Push("NPCEntityRemoved", {
+        npcEntity = { displayName = "Goblin", coordGrid = { x = 1, z = 2, level = 0 } },
+    })
+    luaunit.assertEquals(self.spawned, 0)
+    luaunit.assertEquals(self.despawned, 0)
+end
+
+function TestRestricted:addPlayerSpawn()
+    PlayerSpawn.Register(self.registry, self.runtime)
+    self.despawned = 0
+    local test = self
+    self.registry:RegisterNodeType("fixture.despawned", {
+        category = "action",
+        pins = { { name = "in", kind = "exec", direction = "in" } },
+        run = function() test.despawned = test.despawned + 1 end,
+    })
+    local id = self.graph:AddNode("trigger.player_spawn", {})
+    self.graph:Connect(id, "Spawned", self.graph:AddNode("fixture.spawned"), "in")
+    self.graph:Connect(id, "Despawned", self.graph:AddNode("fixture.despawned"), "in")
+    return id
+end
+
+function TestRestricted:testPlayerSpawnFiresWhileRestricted()
+    self:installAreas(true)
+    self:addPlayerSpawn()
+    self.source:Push("PlayerEntityAdded", {
+        playerEntity = { displayName = "Zezima", coordGrid = { x = 3, z = 4, level = 1 } },
+    })
+    self.source:Push("PlayerEntityRemoved", {
+        playerEntity = { displayName = "Zezima", coordGrid = { x = 3, z = 4, level = 1 } },
+    })
+    luaunit.assertEquals(self.spawned, 1)
+    luaunit.assertEquals(self.despawned, 1)
+end
+
+function TestRestricted:testEntitySpawnStaysSilentForPlayerAndGroundItemWhileRestricted()
+    self:installAreas(true)
+    self:addEntitySpawn()
+    self.source:Push("PlayerEntityAdded", {
+        playerEntity = { displayName = "Zezima", coordGrid = { x = 3, z = 4, level = 1 } },
+    })
+    self.source:Push("ObjStackEntityAdded", {
+        objStackEntity = { coordGrid = { x = 5, z = 5, level = 0 } },
+        objType = { name = "Coins" },
+        count = 100,
+    })
+    luaunit.assertEquals(self.spawned, 0)
 end
 
 function TestRestricted:testEntitySpawnDoesNotFireWhileRestricted()

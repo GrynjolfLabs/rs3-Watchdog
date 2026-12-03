@@ -31,11 +31,11 @@ The name a plugin is declared under in a dependency map — the same string the 
 _Avoid_: Folder, mod id, plugin name (those can differ from this)
 
 **Settings layer**:
-The Plugin Hub manage-tab page for this plugin. Watchdog's page holds the manager key, a lock for the infobox and toasts, a note on what a restricted area changes, and whether the chat and tracking permissions are granted. It holds no per-alert settings. The lock keeps the infobox and toasts from being dragged, and clicks on them reach the game. The player-facing name for the window is manager.
+The Plugin Hub manage-tab page for this plugin. Watchdog's page holds the manager key, a lock for the infobox and toasts, a note titled Restricted areas that reads "While you are in a restricted area, Watchdog will not trigger NPC spawns, Game Message, or Location triggers.", and whether the chat and tracking permissions are granted. It holds no per-alert settings. The lock keeps the infobox and toasts from being dragged, and clicks on them reach the game. The player-facing name for the window is manager.
 _Avoid_: Options menu, config screen, the Alert Manager
 
 **Content layer**:
-The in-game panel for this plugin. The player places it, including beside the inventory, and it stays on screen while playing. Watchdog's panel has a button labeled Toggle that opens and closes the manager. The button stays pressed while the manager is open. Closing it from the title bar or with the manager key releases the button, and opening it with the manager key presses the button. An Object Marker capture tucks the window and leaves the button pressed. Under Toggle, one row holds Reset All Popups and Reset Positions. Reset All Popups clears one-shot notices. Reset Positions puts the infobox and the toasts back where they start, and that place is kept. While the player is Restricted, a line under the buttons reads In Restricted Area, in red, and a description under it says nearby spawns, game messages, and spots you chose will not alert you, while other alerts still work. Otherwise the panel is only the buttons. The panel reads the current answer when it is shown, and follows Restricted changes only while that panel is the one on screen.
+The in-game panel for this plugin. The player places it, including beside the inventory, and it stays on screen while playing. Watchdog's panel has a button labeled Toggle that opens and closes the manager. The button stays pressed while the manager is open. Closing it from the title bar or with the manager key releases the button, and opening it with the manager key presses the button. An Object Marker capture tucks the window and leaves the button pressed. Under Toggle, one row holds Reset All Popups and Reset Positions. Reset All Popups clears one-shot notices. Reset Positions puts the infobox and the toasts back where they start, and that place is kept. While the player is Restricted, a line under the buttons reads In Restricted Area, in red, and a description under it reads "In a restricted area, Watchdog will not trigger NPC spawns, Game Message, or Location triggers." Otherwise the panel is only the buttons. The panel reads the current answer when it is shown, and follows Restricted changes only while that panel is the one on screen.
 _Avoid_: Settings layer (the manage-tab page)
 
 **Manager**:
@@ -481,8 +481,8 @@ replayed), disarms but stays resident on leaving `GAME`, and is discarded and re
 Tracking ID changes. Revoking `trackingAccess` discards the character bucket. A rename keeps the same Bucket. Identity has no switch event. A **pending-resolve flag drained on
 Logic ticks** covers a plugin reload mid-session and a `trackingAccess` grant (`OptionalPermissionChanged`) while already in game. The Runtime fires from armed Scopes. **Fire predicate: armed Scope AND
 enabled-chain true — nothing else** (editor state and the Manager's selected Scope never gate
-firing) (#77, #89). Entity Spawn, the Game Message trigger, and the Location trigger also do not fire while the player
-is Restricted. That is those triggers' own rule. It is separate from this predicate.
+firing) (#77, #89). NPC Spawn, a saved Entity Spawn, the Game Message trigger, and the Location trigger also do not fire while the player
+is Restricted. Player Spawn and Ground Item still Fire. That is those triggers' own rule. It is separate from this predicate.
 _Avoid_: Active / loaded (ambiguous between the two states), enabled (that is the per-Entry switch), Bucket (a Bucket is the saved key, and it is not armed)
 
 **Level** / **bound entry**:
@@ -589,16 +589,40 @@ folds quick-chat into its parent channel. A Chat Trigger exposes only its own Gr
 **Any** means the union of that Trigger's Groups, never the whole enum.
 _Avoid_: Chat category, chat kind, chat class; "chat type" (that is the raw engine `ChatType`)
 
+**Ground item**:
+A stack of an item sitting on a tile. It has a display name, a tile, a stack count, and whether the local player owns it.
+_Avoid_: object (that also means a Loc), item (an inventory slot), Loc
+
+**Tile**:
+The tile an NPC, a player, or a ground item occupied when its spawn trigger fired. The label on that output.
+_Avoid_: coordGrid
+
+**NPC Spawn** (`trigger.npc_spawn`):
+A Trigger that Fires when an NPC spawns or despawns near the player, and it does not Fire while the player is Restricted. The Palette calls it "NPC spawns or despawns nearby."
+_Avoid_: Entity Spawn, mob spawn
+
+**Player Spawn** (`trigger.player_spawn`):
+A Trigger that Fires when another player spawns or despawns near the local player, including while the local player is Restricted. The Palette calls it "Player spawns or despawns nearby."
+_Avoid_: Player Input, Player Chat, friend login
+
+**Ground Item** (`trigger.ground_item`):
+A Trigger that Fires when a ground item appears, its stack count changes, or it despawns. A zero count change does not Fire, a larger stack Fires Spawned, it still Fires while Restricted, and the Palette calls it "Ground item appears, changes, or despawns."
+_Avoid_: Entity Spawn, object spawn, item spawn
+
+**Entity Spawn** (`trigger.entity_spawn`):
+A Trigger that is no longer in the Palette. A saved node stays on it when its kind is Any, when the kind control was never stored, when the kind pin is wired, or when the stored kind is not NPC, player, or object. It still has the kind choice, Mine only, count, owned, and entityKind. While Restricted, the whole node does not Fire. A copy of one of these nodes stays on this type.
+_Avoid_: placing a new Entity Spawn
+
 **Owned**:
-Whether the local player owns a ground-item stack, as reported on an ObjStack event. An Entity Spawn output. False on NPC and player events.
+Whether the local player owns a ground item. An output of Ground Item, and of a saved Entity Spawn, where it is false for an NPC event or a player event.
 _Avoid_: Owner (Scope avoids that word), isOwner (that is the event field's name)
 
 **Mine only**:
-An Entity Spawn control, default off. When on, ground-stack events the player does not own are dropped. NPC and player events still fire.
+A Ground Item control, default off. When on, a ground item the player does not own does not Fire. A saved Entity Spawn still has this control, and on that node an NPC event or a player event still Fires.
 _Avoid_: Owned-only filter on NPCs, isOwner control
 
 **Restricted**:
-The local player is somewhere RestrictedAreas reports as Restricted. While Restricted, the Entity Spawn trigger, the Game Message trigger, and the Location trigger do not Fire. A Location crossing that happens while Restricted does not emit Enter or Leave on the way out. Player Chat, Inventory, Skill, and Logic still Fire. The Game Message action still inserts a line. Effects already showing keep showing. Those triggers stay placeable. If the player's tile cannot be read, RestrictedAreas reports Restricted.
+The local player is somewhere RestrictedAreas reports as Restricted. While Restricted, NPC Spawn does not Fire. Player Spawn still Fires. Ground Item still Fires. A saved Entity Spawn does not Fire for an NPC, a player, and a ground item. The Game Message trigger and the Location trigger do not Fire. A Location crossing that happens while Restricted does not emit Enter or Leave on the way out. Player Chat, Inventory, Skill, and Logic still Fire. The Game Message action still inserts a line. Effects already showing keep showing. NPC Spawn, Player Spawn, Ground Item, the Game Message trigger, and the Location trigger stay placeable. If the player's tile cannot be read, RestrictedAreas reports Restricted.
 _Avoid_: lite, restricted mode; silent, quiet (those are for sound that is not heard; these triggers do not fire)
 
 **Container**:
