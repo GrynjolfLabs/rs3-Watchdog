@@ -11,6 +11,7 @@ local Store = require("src/store")
 local Compress = require("src/compress")
 local Text = require("src/text")
 local DropDismissOn = require("src/drop_dismiss_on")
+local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
 local ChatPermission = require("src/nodes/chat_permission")
 
 local Export = {}
@@ -215,6 +216,7 @@ local function migrateEntries(version, entries)
     -- Envelope schemaVersion already gated; keep this hook so Import stays mint-then-migrate.
     local _ = version
     DropDismissOn.ApplyEntries(entries)
+    RewriteEntitySpawn.ApplyEntries(entries)
     return entries
 end
 

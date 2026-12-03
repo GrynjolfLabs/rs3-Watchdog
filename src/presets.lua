@@ -7,6 +7,7 @@ local ControlKinds = require("src/ui/control_kinds")
 local Util = require("src/util")
 local Text = require("src/text")
 local DropDismissOn = require("src/drop_dismiss_on")
+local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
 local Compress = require("src/compress")
 
 local Presets = {}
@@ -169,6 +170,7 @@ local function loadLegacy()
         -- Same raw document Instantiate reads. It does not migrate a second time.
         if type(preset) == "table" and type(preset.graph) == "table" then
             preset.layout = DropDismissOn.Apply(preset.graph, preset.layout)
+            RewriteEntitySpawn.Apply(preset.graph, preset.variables)
         end
     end
     return doc, nil
@@ -199,6 +201,8 @@ local function loadIndex(text)
             if payload ~= nil and payload.version == PAYLOAD_VERSION and type(payload.graph) == "table" then
                 preset.graph = payload.graph
                 preset.layout = DropDismissOn.Apply(payload.graph, payload.layout)
+                -- variables live on the index row; the graph lives in the payload.
+                RewriteEntitySpawn.Apply(payload.graph, preset.variables)
             end
             doc.presets[#doc.presets + 1] = preset
         end

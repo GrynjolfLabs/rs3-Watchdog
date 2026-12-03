@@ -23,11 +23,11 @@ local RESTRICTED_LISTENER = "watchdog.restricted"
 local TEXT_RGBA = 220 * 0x1000000 + 222 * 0x10000 + 230 * 0x100 + 255
 local RESTRICTED_LINE = "In Restricted Area"
 local RESTRICTED_DETAIL =
-"In a restricted area, Watchdog will not trigger Spawn, Game Message, or Location triggers."
+"In a restricted area, Watchdog will not trigger NPC spawns, Game Message, or Location triggers."
 -- Settings has no red title, so this block has to say what a restricted area is.
 local SETTINGS_RESTRICTED_TITLE = "Restricted areas"
 local SETTINGS_RESTRICTED_BODY =
-"While you are in a restricted area, Watchdog will not trigger Spawn, Game Message, or Location triggers."
+"While you are in a restricted area, Watchdog will not trigger NPC spawns, Game Message, or Location triggers."
 -- Red, packed 0xRRGGBBAA like TEXT_RGBA. Only the restricted title uses it.
 local RESTRICTED_RGBA = 255 * 0x1000000 + 48 * 0x10000 + 48 * 0x100 + 255
 
