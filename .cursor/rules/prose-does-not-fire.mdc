@@ -1,0 +1,28 @@
+---
+description: When a node is off or not firing, write "is disabled" or "does not fire". Silent is for sound.
+alwaysApply: true
+---
+
+# Off nodes do not fire
+
+When prose says a node, alert, trigger, or group is not running, use one of these:
+
+- **is disabled**. Its own `enabled` flag is false, or an ancestor Group is disabled (the enabled-chain).
+- **does not fire**. No Fire is emitted, and the enabled switch is not the point. Restricted, a disarmed Scope, a closed gate, and chat permission off are this case.
+
+A disabled entry also does not fire. Name the switch when the switch is the subject. Name the missing Fire when the Fire is the subject.
+
+Unavailable is its own word. A Palette row that cannot be placed stays Unavailable.
+
+Silent, silence, and quiet are for sound that is not heard. A Play Sound or pack audio file that does not play is silent.
+
+```text
+Bad: The Location trigger stays silent while the player is Restricted.
+Good: The Location trigger does not fire while the player is Restricted.
+
+Bad: A disabled Group silences its subtree.
+Good: A disabled Group keeps its subtree from firing.
+
+Bad: The alert stays silent until the Group is enabled.
+Good: The alert does not fire until the Group is enabled.
+```

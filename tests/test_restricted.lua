@@ -1,4 +1,4 @@
--- Entity Spawn and the Game Message trigger stay quiet while RestrictedAreas
+-- Entity Spawn and the Game Message trigger do not fire while RestrictedAreas
 -- reports Restricted. Real dispatcher, fake event source, fake global.
 -- IsRestricted() is the whole answer; this suite does not load that plugin.
 

@@ -209,7 +209,7 @@ palette.
 _Avoid_: Catalog, menu, context menu, MiniMenu, node browser
 
 **Unavailable**:
-A Palette row that is shown and cannot be placed. It is dim, it does not highlight, and the reason is drawn after the name. Drag-to-Create does not list these rows. A gate can put a real node type into this state. While chat permission is off, the Game Message trigger, the Player Chat trigger, and the Game Message action each show "needs chat permission". Shortest Path shows "needs Shortest Path" while that plugin is absent. The type stays registered, so a node already on a graph remains. A fire of the Game Message action or Shortest Path does nothing while its gate is closed. The client delivers ChatMessage only when chat permission is granted, so those two triggers stay quiet until then. When the gate opens, the row can be placed again and the next fire runs. Rows whose API does not exist yet stay Unavailable permanently.
+A Palette row that is shown and cannot be placed. It is dim, it does not highlight, and the reason is drawn after the name. Drag-to-Create does not list these rows. A gate can put a real node type into this state. While chat permission is off, the Game Message trigger, the Player Chat trigger, and the Game Message action each show "needs chat permission". Shortest Path shows "needs Shortest Path" while that plugin is absent. The type stays registered, so a node already on a graph remains. A fire of the Game Message action or Shortest Path does nothing while its gate is closed. The client delivers ChatMessage only when chat permission is granted, so those two triggers do not fire until then. When the gate opens, the row can be placed again and the next fire runs. Rows whose API does not exist yet stay Unavailable permanently.
 _Avoid_: Disabled, hidden, greyed out
 
 **Drag-to-Create**:
@@ -445,7 +445,7 @@ _Avoid_: Prompt, placeholder, parameter; Injection Token (that is a fire-time `{
 
 **Group**:
 A branch Entry (`kind = "group"`) with a `children` array of Entries (alerts and/or nested groups).
-Its `enabled` is an **inheritable master switch**: a disabled Group silences its whole subtree, so
+Its `enabled` is an **inheritable master switch**: a disabled Group keeps its whole subtree from firing, so
 an Alert fires iff its own `enabled` AND every ancestor Group's `enabled` are true — the
 **enabled-chain** (#75).
 _Avoid_: Folder, category, section; "group" as a verb (that is bulk New-group, #82)
@@ -481,8 +481,8 @@ replayed), disarms but stays resident on leaving `GAME`, and is discarded and re
 Tracking ID changes. Revoking `trackingAccess` discards the character bucket. A rename keeps the same Bucket. Identity has no switch event. A **pending-resolve flag drained on
 Logic ticks** covers a plugin reload mid-session and a `trackingAccess` grant (`OptionalPermissionChanged`) while already in game. The Runtime fires from armed Scopes. **Fire predicate: armed Scope AND
 enabled-chain true — nothing else** (editor state and the Manager's selected Scope never gate
-firing) (#77, #89). Entity Spawn, the Game Message trigger, and the Location trigger also stay silent while the player
-is Restricted; that silence is those triggers' own rule, not this predicate.
+firing) (#77, #89). Entity Spawn, the Game Message trigger, and the Location trigger also do not fire while the player
+is Restricted. That is those triggers' own rule. It is separate from this predicate.
 _Avoid_: Active / loaded (ambiguous between the two states), enabled (that is the per-Entry switch), Bucket (a Bucket is the saved key, and it is not armed)
 
 **Level** / **bound entry**:
@@ -599,7 +599,7 @@ _Avoid_: Owned-only filter on NPCs, isOwner control
 
 **Restricted**:
 The local player is somewhere RestrictedAreas reports as Restricted. While Restricted, the Entity Spawn trigger, the Game Message trigger, and the Location trigger do not Fire. A Location crossing that happens while Restricted does not emit Enter or Leave on the way out. Player Chat, Inventory, Skill, and Logic still Fire. The Game Message action still inserts a line. Effects already showing keep showing. Those triggers stay placeable. If the player's tile cannot be read, RestrictedAreas reports Restricted.
-_Avoid_: lite, restricted mode
+_Avoid_: lite, restricted mode; silent, quiet (those are for sound that is not heard; these triggers do not fire)
 
 **Container**:
 Which client inventory an Inventory Trigger watches. v1 is two engine `InvType`s, labeled

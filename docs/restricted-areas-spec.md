@@ -10,10 +10,10 @@ Watchdog asks RestrictedAreas. While that plugin reports Restricted, the Entity 
 
 ## User Stories
 
-1. As a player with RestrictedAreas installed, I want Entity Spawn not to Fire while I am Restricted, so that spawn alerts stay quiet there.
-2. As a player with RestrictedAreas installed, I want the Game Message trigger not to Fire while I am Restricted, so that game-message alerts stay quiet there.
-3. As a player with RestrictedAreas installed, I want the Location trigger not to Fire while I am Restricted, and I want a crossing that happened while I was Restricted not to emit Enter or Leave once I am unrestricted, so that location alerts stay quiet there.
-4. As a player, I want Player Chat, Inventory, Skill, and Logic to keep Firing while I am Restricted, so that only spawn, game-message, and location triggers go quiet.
+1. As a player with RestrictedAreas installed, I want Entity Spawn not to Fire while I am Restricted, so that spawn alerts do not fire there.
+2. As a player with RestrictedAreas installed, I want the Game Message trigger not to Fire while I am Restricted, so that game-message alerts do not fire there.
+3. As a player with RestrictedAreas installed, I want the Location trigger not to Fire while I am Restricted, and I want a crossing that happened while I was Restricted not to emit Enter or Leave once I am unrestricted, so that location alerts do not fire there.
+4. As a player, I want Player Chat, Inventory, Skill, and Logic to keep Firing while I am Restricted, so that only spawn, game-message, and location triggers do not fire.
 5. As a player, I want the Game Message action to still insert a local line while I am Restricted, so that sending a line is not the same thing as the trigger.
 6. As a player, I want a toast or marker that is already showing to keep showing when I become Restricted, so that only new fires are suppressed.
 7. As an alert author, I want Entity Spawn, the Game Message trigger, and the Location trigger to stay placeable while I am Restricted, so that they do not become Unavailable.
@@ -43,7 +43,7 @@ Watchdog asks RestrictedAreas. While that plugin reports Restricted, the Entity 
 - Do not reimplement the predicate. `IsRestricted()` is the answer. True means Restricted. Call `RestrictedAreas` directly; do not branch on the global being missing.
 - Entity Spawn and the Game Message trigger consult `IsRestricted()` when they handle an event. They do not subscribe. While the answer is true they do not Fire. Their node types stay registered and placeable.
 - The Location trigger is a poll. While `IsRestricted()` is true its transform returns nil, which freezes edge state for that tick. That is separate from logout, which is nil because the player is unavailable and does not change the seed. The first sample after the player is unrestricted again changes the poll seed key, so the crossing that happened while Restricted does not emit Enter or Leave. The check does not live in the poll filter: a false filter would emit the edge.
-- The armed-bucket and enabled-chain fire rule is unchanged. This silence is those triggers' own rule.
+- The armed-bucket and enabled-chain fire rule is unchanged. Not firing is those triggers' own rule.
 - The content panel keeps one button labeled Toggle that opens the manager. While Restricted, a line under that button reads In Restricted Area in red, and the line under that reads "Nearby spawns, game messages, and spots you chose will not alert you. Other alerts still work." Otherwise the panel is only the button. The settings page has its own note, titled Restricted areas, that says while you are in a restricted area Watchdog will not alert you about nearby spawns, game messages, or walking into or out of a spot you chose, and that other alerts still work.
 - When the panel is shown, call `IsRestricted()` and paint from that. Then `Subscribe` under one Watchdog-owned name. On a Restricted change, paint the new boolean only while this panel is the one on screen. `Unsubscribe` that name when the panel subscription ends and on shutdown.
 - On optional-dependency change for RestrictedAreas, read `IsRestricted()` and subscribe again. Call `Unsubscribe` on `RestrictedAreas` when the panel subscription ends. Do not keep a second reference to that table.

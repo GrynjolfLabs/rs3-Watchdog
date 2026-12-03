@@ -1,6 +1,6 @@
 -- Entity Spawn trigger (`trigger.entity_spawn`, #32) through the real dispatcher and fake event
--- source. RestrictedAreas is installed as not restricted; silence while restricted lives in
--- test_restricted.
+-- source. RestrictedAreas is installed as not restricted. They do not fire while
+-- restricted, and that case lives in test_restricted.
 
 local luaunit = require("luaunit")
 local Registry = require("registry")

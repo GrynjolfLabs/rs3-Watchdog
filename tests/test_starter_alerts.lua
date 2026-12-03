@@ -216,9 +216,9 @@ end
 
 -- Idle XP copies as an ordinary Alert. Client Tick interval 50 steps a Counter
 -- once a second. Compare b defaults to 10 and is a Variable. Do Once starts
--- closed, so the first stretch of idle time stays quiet. An XP drop resets
--- the counter and re-arms Do Once, and its skill filter is the other Variable.
--- Reset terminates, so the drop does not reach the sound.
+-- closed, so the alert does not fire through the first stretch of idle time. An XP
+-- drop resets the counter and re-arms Do Once, and its skill filter is the other
+-- Variable. Reset terminates, so the drop does not reach the sound.
 function TestStarterAlerts:testIdleXpCopiesAnOrdinaryAlert()
     luaunit.assertNotNil(self.packs)
     local groups = PackRows.AlertPresetGroups(self.packs)
@@ -620,7 +620,7 @@ end
 
 -- Worked pool: max 1000 and percent 25 meet at current 250.
 -- 250 is still on the line, because the compare is <=. 251 recovers.
--- 0 <= 0, so an empty pool alarms. The first sample stays silent.
+-- 0 <= 0, so an empty pool alarms. The first sample does not fire.
 local function transmitVar(events, id)
     events:Push("VarTransmit", { var = { id = id, oldValue = -1, newValue = -2 } })
 end

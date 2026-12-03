@@ -8,4 +8,4 @@ Leave the character Alert memory-only. Rejected. This session would fire the new
 
 ## Consequences
 
-An Alert whose Scope is not loaded is not matched. A disarmed resident Scope is matched. Disable releases that Alert's visuals. Enable does not restore them. A matched Alert inside a disabled Group still has its own flag written, and it stays silent until that Group is enabled. The Manager checkbox is a different control. It flips one Entry by id and saves that Entry's Bucket. A failed save does not put the flag back. That rule is ADR 0015.
+An Alert whose Scope is not loaded is not matched. A disarmed resident Scope is matched. Disable releases that Alert's visuals. Enable does not restore them. A matched Alert inside a disabled Group still has its own flag written, and it does not fire until that Group is enabled. The Manager checkbox is a different control. It flips one Entry by id and saves that Entry's Bucket. A failed save does not put the flag back. That rule is ADR 0015.

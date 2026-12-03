@@ -92,7 +92,7 @@ local function productionRead(resource)
     return nil
 end
 
--- Weak-keyed by graph. The first successful read stays silent. A new dropdown value drops that sample.
+-- Weak-keyed by graph. The first successful read does not fire. A new dropdown value drops that sample.
 local function samplesOf(runtime)
     if runtime._resourceSamples == nil then
         runtime._resourceSamples = setmetatable({}, { __mode = "k" })

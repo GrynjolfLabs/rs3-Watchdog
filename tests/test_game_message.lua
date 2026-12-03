@@ -1,7 +1,7 @@
 -- Game Message trigger (`trigger.game_message`, #56) against a real LibNodeGraph driven
 -- through the fake event source + runtime dispatcher - never a hand-built ctx
 -- (see CONTEXT.md *Testing node types*). RestrictedAreas is installed as not restricted;
--- silence while restricted lives in test_restricted.
+-- they do not fire while restricted, and that case lives in test_restricted.
 
 local luaunit = require("luaunit")
 local Registry = require("registry")
