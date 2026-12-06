@@ -101,18 +101,15 @@ function TestStore:testLoadOnFreshInstallIsEmptyBucket()
     luaunit.assertEquals(doc.entries, {})
 end
 
-function TestStore:testBucketRoundTripsVersionEntriesAndAnchor()
+function TestStore:testBucketRoundTripsVersionAndEntries()
     local doc = Store.Empty()
     seedAlert(self, doc, "alpha", true)
-    Store.SetInfoBoxAnchor(doc, 12, 34)
 
     local reloaded = saveAndReload(doc)
 
     luaunit.assertEquals(reloaded.version, 2)
     luaunit.assertEquals(#reloaded.entries, 1)
     luaunit.assertEquals(reloaded.entries[1].name, "alpha")
-    local x, y = Store.GetInfoBoxAnchor(reloaded)
-    luaunit.assertEquals({ x, y }, { 12, 34 })
 end
 
 --- Entry-tree helpers: MintId ------------------------------------------------------------
@@ -870,28 +867,47 @@ function TestStore:testPlaceholderRestoresToRealNodeWhenTypeReturns()
     luaunit.assertEquals(#restored[1].graph:GetConnections(), 1)
 end
 
---- InfoBox Area anchor (#41) --------------------------------------------------------------
+--- InfoBox strip position: its own plain string, not a scope field (#41) -----
 
-function TestStore:testGetInfoBoxAnchorNilOnFreshBucket()
-    local x, y = Store.GetInfoBoxAnchor(Store.Empty())
+function TestStore:testInfoBoxAnchorIsAPlainStringBesideTheScope()
+    local x, y = Store.LoadInfoBoxAnchor()
     luaunit.assertNil(x)
     luaunit.assertNil(y)
+
+    luaunit.assertTrue(Store.SaveInfoBoxAnchor(12, 34))
+
+    local text = PersistentDB:GetString("watchdog_infobox_anchor")
+    luaunit.assertNotEquals(text:sub(1, 3), "WD1")
+    x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 12, 34 })
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("global"))
 end
 
-function TestStore:testSetInfoBoxAnchorRoundTrips()
-    local doc = Store.Empty()
-    Store.SetInfoBoxAnchor(doc, 12, 34)
-    local x, y = Store.GetInfoBoxAnchor(doc)
-    luaunit.assertEquals({ x, y }, { 12, 34 })
+function TestStore:testAnAlreadySplitScopeIsNotMinedForTheInfoboxAnchor()
+    local stored = Compress.compress(LibNodeGraph.Json.Default.encode({
+        version = 3,
+        entries = {},
+        infoboxAnchor = { x = 12, y = 34 },
+    }))
+    PersistentDB:SetString("scope_global", stored)
+
+    local loaded = Store.LoadScope("global")
+
+    luaunit.assertEquals(PersistentDB:GetString("scope_global"), stored)
+    luaunit.assertNil(loaded.infoboxAnchor)
+    luaunit.assertNil(Store.LoadInfoBoxAnchor())
 end
 
-function TestStore:testInfoBoxAnchorSurvivesSaveAndLoad()
+function TestStore:testAnInfoboxAnchorDoesNotCreateAnEmptyScope()
     local doc = Store.Empty()
-    Store.SetInfoBoxAnchor(doc, 12, 34)
+    doc.infoboxAnchor = { x = 4, y = 5 }
 
-    local reloaded = saveAndReload(doc)
-    local x, y = Store.GetInfoBoxAnchor(reloaded)
-    luaunit.assertEquals({ x, y }, { 12, 34 })
+    luaunit.assertTrue(Store.SaveTree("global", doc))
+
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("global"))
+    luaunit.assertNil(PersistentDB:GetString("watchdog_infobox_anchor"))
 end
 
 --- Per-character Buckets: keyed I/O (#89) --------------------------------------------------
@@ -1153,7 +1169,6 @@ end
 function TestStore:testSplitScopeRoundTripsTheTreeAndTheAlertGraph()
     local doc = Store.Empty()
     local id = seedAlert(self, doc, "alpha", true)
-    Store.SetInfoBoxAnchor(doc, 12, 34)
     local entry = Store.FindById(doc, id)
 
     luaunit.assertTrue(Store.SaveAlert("global", entry))
@@ -1168,8 +1183,7 @@ function TestStore:testSplitScopeRoundTripsTheTreeAndTheAlertGraph()
     luaunit.assertEquals(scope.entries[1].enabled, true)
     luaunit.assertNil(scope.entries[1].graph)
     luaunit.assertNil(scope.entries[1].layout)
-    luaunit.assertEquals(scope.infoboxAnchor.x, 12)
-    luaunit.assertEquals(scope.infoboxAnchor.y, 34)
+    luaunit.assertNil(scope.infoboxAnchor)
 
     local alert = decodeToken(PersistentDB:GetString("scope_global_alert_" .. id))
     luaunit.assertEquals(alert.version, 1)
@@ -1182,8 +1196,7 @@ function TestStore:testSplitScopeRoundTripsTheTreeAndTheAlertGraph()
     luaunit.assertEquals(loaded.entries[1].name, "alpha")
     luaunit.assertEquals(loaded.entries[1].graph.version, 1)
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].type, "fixture.trigger")
-    local x, y = Store.GetInfoBoxAnchor(loaded)
-    luaunit.assertEquals({ x, y }, { 12, 34 })
+    luaunit.assertNil(loaded.infoboxAnchor)
     local restored = Store.RestoreAll(loaded, self.registry)
     luaunit.assertEquals(#restored, 1)
     luaunit.assertEquals(restored[1].name, "alpha")
@@ -1196,7 +1209,7 @@ function TestStore:testTheSameAlertIdInTwoScopesIsTwoKeys()
     local character = graphWithOneNode(self.registry)
     Store.InsertEntry(playerDoc, Store.NewAlertEntry(id, "character-horn", character, {}, true))
     playerDoc.entries[1].graph.nodes[1].name = "character only"
-    Store.SetInfoBoxAnchor(playerDoc, 9, 9)
+    playerDoc.infoboxAnchor = { x = 9, y = 9 }
     local groupId = Store.MintId(globalDoc)
     Store.InsertEntry(globalDoc, Store.NewGroupEntry(groupId, "folder", true, {}))
     local nestedId = seedAlert(self, globalDoc, "nested", false, groupId)
@@ -1218,6 +1231,7 @@ function TestStore:testTheSameAlertIdInTwoScopesIsTwoKeys()
     luaunit.assertEquals(scope.entries[2].children[1].enabled, false)
     luaunit.assertNil(scope.entries[2].children[1].graph)
     luaunit.assertNil(decodeToken(PersistentDB:GetString("scope_player_42")).infoboxAnchor)
+    luaunit.assertNil(PersistentDB:GetString("watchdog_infobox_anchor"))
 
     local loadedGlobal = Store.LoadScope("global")
     local loadedPlayer = Store.LoadScope("player_42")
@@ -1228,9 +1242,7 @@ function TestStore:testTheSameAlertIdInTwoScopesIsTwoKeys()
     luaunit.assertEquals(loadedPlayer.entries[1].name, "character-horn")
     luaunit.assertEquals(loadedPlayer.entries[1].graph.nodes[1].name, "character only")
     luaunit.assertNil(loadedPlayer.infoboxAnchor)
-    local x, y = Store.GetInfoBoxAnchor(loadedGlobal)
-    luaunit.assertNil(x)
-    luaunit.assertNil(y)
+    luaunit.assertNil(Store.LoadInfoBoxAnchor())
 end
 
 function TestStore:testAScopeRenameLeavesTheAlertKey()
@@ -1527,7 +1539,7 @@ end
 function TestStore:testStartupMovesALegacyScopeOntoTheNewKeys()
     local doc = Store.Empty()
     local id = seedAlert(self, doc, "Horn", true)
-    Store.SetInfoBoxAnchor(doc, 3, 4)
+    doc.infoboxAnchor = { x = 3, y = 4 }
     luaunit.assertTrue(Store.SaveTo("global", doc))
     local legacy = PersistentDB:GetString("global")
 
@@ -1543,15 +1555,81 @@ function TestStore:testStartupMovesALegacyScopeOntoTheNewKeys()
     luaunit.assertEquals(scope.entries[1].enabled, true)
     luaunit.assertNil(scope.entries[1].graph)
     luaunit.assertNil(scope.entries[1].layout)
-    luaunit.assertEquals(scope.infoboxAnchor, { x = 3, y = 4 })
+    luaunit.assertNil(scope.infoboxAnchor)
+    local x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 3, 4 })
     local alert = decodeToken(PersistentDB:GetString("scope_global_alert_" .. id))
     luaunit.assertEquals(alert.version, 1)
     luaunit.assertEquals(alert.graph.nodes[1].type, "fixture.trigger")
     local loaded = Store.LoadScope("global")
     luaunit.assertEquals(loaded.entries[1].name, "Horn")
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].type, "fixture.trigger")
-    luaunit.assertEquals(loaded.infoboxAnchor.x, 3)
-    luaunit.assertEquals(loaded.infoboxAnchor.y, 4)
+    luaunit.assertNil(loaded.infoboxAnchor)
+    x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 3, 4 })
+end
+
+function TestStore:testMigrationDoesNotOverwriteAnInfoboxAnchorAlreadyStored()
+    luaunit.assertTrue(Store.SaveInfoBoxAnchor(1, 2))
+    local kept = PersistentDB:GetString("watchdog_infobox_anchor")
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    doc.infoboxAnchor = { x = 9, y = 9 }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+
+    luaunit.assertEquals(Store.MigrateListed(), {})
+
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertEquals(PersistentDB:GetString("watchdog_infobox_anchor"), kept)
+    luaunit.assertNil(decodeToken(PersistentDB:GetString("scope_global")).infoboxAnchor)
+    local x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 1, 2 })
+end
+
+function TestStore:testAFailedInfoboxAnchorWriteDoesNotFinishScopeMigration()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    doc.infoboxAnchor = { x = 3, y = 4 }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    local lines = {}
+    log = function(message) lines[#lines + 1] = tostring(message) end
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        if key == "watchdog_infobox_anchor" then return false end
+        return inner(self, key, value)
+    end
+
+    local failures = Store.MigrateListed()
+    log = nil
+
+    luaunit.assertEquals(#failures, 1)
+    luaunit.assertEquals(failures[1].identity, "global")
+    luaunit.assertEquals(failures[1].reason, "failed")
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("watchdog_infobox_anchor"))
+    luaunit.assertNil(PersistentDB:GetString("scope_global_alert_1"))
+    luaunit.assertStrContains(table.concat(lines, "\n"), "infobox")
+end
+
+function TestStore:testAnEmptyLegacyScopeStillCopiesItsInfoboxAnchor()
+    local legacy = LibNodeGraph.Json.Default.encode({
+        version = 2,
+        entries = {},
+        infoboxAnchor = { x = 6, y = 7 },
+    })
+    PersistentDB:SetString("global", legacy)
+
+    luaunit.assertEquals(Store.MigrateListed(), {})
+
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    local scope = decodeToken(PersistentDB:GetString("scope_global"))
+    luaunit.assertEquals(scope.entries, {})
+    luaunit.assertNil(scope.infoboxAnchor)
+    local x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 6, 7 })
 end
 
 function TestStore:testAnEmptyLegacyScopeBecomesAnEmptyNewDocument()
@@ -2329,29 +2407,23 @@ function TestStore:testAnEditWhileTheNewScopeKeyIsAbsentStoresEveryAlert()
     luaunit.assertEquals(again.entries[2].graph.nodes[1].controls.text, "edited")
 end
 
-function TestStore:testMovingTheInfoboxWritesOnlyTheGlobalTree()
+function TestStore:testMovingTheInfoboxWritesOnlyItsAnchorKey()
     local doc = Store.Empty()
     local id = seedAlert(self, doc, "Horn", true)
     luaunit.assertTrue(Store.SaveAlert("global", doc.entries[1]))
     luaunit.assertTrue(Store.SaveScope("global", doc))
+    local scopeBefore = PersistentDB:GetString("scope_global")
     local alertBefore = PersistentDB:GetString("scope_global_alert_" .. id)
-    Store.SetInfoBoxAnchor(doc, 8, 9)
-    local writes = {}
-    local inner = PersistentDB.SetString
-    function PersistentDB:SetString(key, value)
-        writes[key] = (writes[key] or 0) + 1
-        return inner(self, key, value)
-    end
 
-    luaunit.assertTrue(Store.SaveTree("global", doc))
+    luaunit.assertTrue(Store.SaveInfoBoxAnchor(8, 9))
 
-    luaunit.assertEquals(writes.scope_global, 1)
-    luaunit.assertNil(writes["scope_global_alert_" .. id])
+    luaunit.assertEquals(PersistentDB:GetString("scope_global"), scopeBefore)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_" .. id), alertBefore)
     luaunit.assertNil(PersistentDB:GetString("global"))
-    local loaded = Store.LoadScope("global")
-    local x, y = Store.GetInfoBoxAnchor(loaded)
+    local x, y = Store.LoadInfoBoxAnchor()
     luaunit.assertEquals({ x, y }, { 8, 9 })
+    local loaded = Store.LoadScope("global")
+    luaunit.assertNil(loaded.infoboxAnchor)
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].type, "fixture.trigger")
 end
 

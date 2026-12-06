@@ -265,18 +265,18 @@ runtime:SetEnabledResolver(function(id, bucketKey)
 end)
 
 do
-    local ax, ay = Store.GetInfoBoxAnchor(document)
-    if ax ~= nil and ay ~= nil then
+    local ax, ay = Store.LoadInfoBoxAnchor()
+    -- The legacy document still holds the point until migration writes the plain key.
+    if ax == nil and type(document.infoboxAnchor) == "table" then
+        ax, ay = document.infoboxAnchor.x, document.infoboxAnchor.y
+    end
+    if type(ax) == "number" and type(ay) == "number" then
         runtime.infobox:SetAnchor(ax, ay)
     end
 end
 runtime.infobox:SetPersistence({
     SaveAnchor = function(x, y)
-        Store.SetInfoBoxAnchor(document, x, y)
-        local ok, reason = Store.SaveTree("global", document)
-        if ok ~= true and reportFailedSave ~= nil then
-            reportFailedSave(reason)
-        end
+        Store.SaveInfoBoxAnchor(x, y)
     end,
 })
 

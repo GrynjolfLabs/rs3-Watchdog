@@ -1,6 +1,6 @@
 -- store.lua - PersistentDB Buckets and the Entry tree (LibNodeGraph never touches persistentdb).
 --
--- One Bucket per scope: `{ version, entries, infoboxAnchor }` under an un-prefixed key
+-- One Bucket per scope: `{ version, entries }` under an un-prefixed key
 -- (`global` or `player_<tracking id>` - PersistentDB is already plugin-scoped).
 --
 -- A scope that has moved keeps the tree at `scope_global` or `scope_player_<tracking id>`
@@ -46,7 +46,6 @@ end
 ---@class Watchdog.Bucket
 ---@field version integer                          # schema version (DOC_VERSION), for migrations
 ---@field entries Watchdog.Entry[]                 # root-level entries, in order
----@field infoboxAnchor Watchdog.Point|nil         # shared InfoBox strip; nil until moved
 
 ---@class Watchdog.RestoredAlert
 ---@field id integer
@@ -110,7 +109,7 @@ end
 
 ---@return Watchdog.Bucket
 function Store.Empty()
-    return { version = DOC_VERSION, entries = {}, infoboxAnchor = nil }
+    return { version = DOC_VERSION, entries = {} }
 end
 
 --- Entry-tree helpers (id-keyed) ----------------------------------------------------------
@@ -520,23 +519,73 @@ function Store.RestoreAll(doc, registry)
     return restored
 end
 
---- InfoBox Area anchor --------------------------------------------------------------------
--- Strip position is bucket-level, not per-entry.
+--- InfoBox strip position -----------------------------------------------------------------
+-- Its own plain JSON string, like the toast anchor. The legacy `global`
+-- document is the last scope that stores it. The migration onto `scope_global`
+-- copies the point here and does not write the field onto the new scope.
 
----@param doc Watchdog.Bucket
----@param x number
----@param y number
-function Store.SetInfoBoxAnchor(doc, x, y)
-    doc.infoboxAnchor = { x = x, y = y }
+local INFOBOX_ANCHOR_KEY = "watchdog_infobox_anchor"
+
+---@param value any
+---@return Watchdog.Point|nil
+local function anchorPoint(value)
+    if type(value) ~= "table" or type(value.x) ~= "number" or type(value.y) ~= "number" then
+        return nil
+    end
+    return { x = value.x, y = value.y }
 end
 
----@param doc Watchdog.Bucket
 ---@return number|nil x
 ---@return number|nil y
-function Store.GetInfoBoxAnchor(doc)
-    local a = doc.infoboxAnchor
-    if a == nil then return nil, nil end
-    return a.x, a.y
+function Store.LoadInfoBoxAnchor()
+    if PersistentDB == nil then return nil, nil end
+    local c = codec()
+    if c == nil then return nil, nil end
+    local text
+    local got = pcall(function() text = PersistentDB:GetString(INFOBOX_ANCHOR_KEY) end)
+    if not got or type(text) ~= "string" or text == "" then return nil, nil end
+    local ok, pos = pcall(function() return c.decode(text) end)
+    local point = ok and anchorPoint(pos) or nil
+    if point == nil then return nil, nil end
+    return point.x, point.y
+end
+
+---@param x number
+---@param y number
+---@return boolean
+function Store.SaveInfoBoxAnchor(x, y)
+    if type(x) ~= "number" or type(y) ~= "number" then return false end
+    if PersistentDB == nil then return false end
+    local c = codec()
+    if c == nil then return false end
+    local ok, text = pcall(function() return c.encode({ x = x, y = y }) end)
+    if not ok or text == nil then return false end
+    local setOk, stored = pcall(function()
+        return PersistentDB:SetString(INFOBOX_ANCHOR_KEY, text)
+    end)
+    if not setOk or stored ~= true then
+        if log ~= nil then
+            log("Watchdog: infobox anchor could not be saved - " .. tostring(stored))
+        end
+        return false
+    end
+    return true
+end
+
+-- Called while `scope_global` is still absent. A point already on the plain
+-- key wins. A failed write leaves the legacy field in place and reports
+-- failure, so the new scope key stays absent and the next startup tries again.
+---@param doc Watchdog.Bucket
+---@return boolean
+local function moveInfoboxAnchor(doc)
+    local point = anchorPoint(doc.infoboxAnchor)
+    if point == nil then return true end
+    local x = Store.LoadInfoBoxAnchor()
+    if x == nil and not Store.SaveInfoBoxAnchor(point.x, point.y) then
+        return false
+    end
+    doc.infoboxAnchor = nil
+    return true
 end
 
 -- Dismiss On and a fixed Entity Spawn kind are read here, on the saved
@@ -862,10 +911,6 @@ function Store.SaveScope(identity, doc)
         version = SCOPE_DOC_VERSION,
         entries = entries,
     }
-    -- The infobox anchor lives on the global tree only.
-    if identity == "global" and type(doc.infoboxAnchor) == "table" then
-        payload.infoboxAnchor = { x = doc.infoboxAnchor.x, y = doc.infoboxAnchor.y }
-    end
     return writeToken(key, payload)
 end
 
@@ -1021,6 +1066,8 @@ function Store.LoadScope(identity)
         end
     end
     collectUnread(payload.entries)
+    -- Not part of this document. The legacy migration is what copies it.
+    payload.infoboxAnchor = nil
     return payload, unread
 end
 
@@ -1069,8 +1116,9 @@ local function migrateIdentity(identity)
 end
 
 -- A non-empty legacy value that does not decode must not gain a new key.
--- An empty in-memory tree with no legacy document and no anchor is not a
--- save: writing one would make the next startup skip migration.
+-- An empty in-memory tree with no legacy document is not a save: writing one
+-- would make the next startup skip migration. The infobox position has its
+-- own key, so it is not a reason to create the scope.
 ---@param identity string
 ---@param doc Watchdog.Bucket
 ---@return boolean blocked
@@ -1083,9 +1131,8 @@ local function emptyWriteGuard(identity, doc)
     local got = pcall(function() text = PersistentDB:GetString(identity) end)
     if not got then return true, false end
     if type(text) ~= "string" or text == "" then
-        local anchor = type(doc.infoboxAnchor) == "table"
         local hasEntries = type(doc.entries) == "table" and #doc.entries > 0
-        return false, not anchor and not hasEntries
+        return false, not hasEntries
     end
     local c = codec()
     local decodedOk, decoded = false, nil
@@ -1114,6 +1161,11 @@ function Store.PersistScope(identity, doc)
     local blocked, inventing = emptyWriteGuard(identity, doc)
     if blocked then return false, "failed" end
     if inventing then return true end
+    if identity == "global" and newScopeAbsent(identity) then
+        if not moveInfoboxAnchor(doc) then
+            return false, "failed"
+        end
+    end
     for _, entry in ipairs(Store.Leaves(doc)) do
         local ok, reason = Store.SaveAlert(identity, entry)
         if not ok then
