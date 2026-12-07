@@ -654,6 +654,9 @@ function ScopeEdits:ImportJson(scopeKey, text)
         end
     end
     local saved = self:_saveCreated(key, doc, newLeaves)
+    if not saved then
+        return leave(), false, "Could not save the import."
+    end
     if #newLeaves > 0 then
         local temp = self.store.Empty()
         temp.entries = newLeaves
@@ -664,9 +667,6 @@ function ScopeEdits:ImportJson(scopeKey, text)
             end
             self.runtime:AddAlert(alert.id, alert.name, alert.graph, alert.enabled ~= false, key, self.store.FindById(doc, alert.id))
         end
-    end
-    if not saved then
-        return leave(), false, "Could not save the import."
     end
     return leave(), true, report
 end
@@ -690,7 +690,9 @@ function ScopeEdits:_finishCreate(doc, key, list, entry, graph, layout, err)
     if self.store.ScopeStorage(key) == "unreadable" then
         return leave(), nil, "This scope could not be read."
     end
-    self:_saveCreated(key, doc, { entry })
+    if not self:_saveCreated(key, doc, { entry }) then
+        return leave(), nil, "Could not save the alert."
+    end
     rememberAlert(list, entry.id, entry.name, graph, layout)
     self.runtime:AddAlert(entry.id, entry.name, graph, true, key, entry)
     return leave(), entry.id, nil

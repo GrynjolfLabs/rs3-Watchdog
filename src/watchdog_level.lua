@@ -4,6 +4,7 @@
 
 local DropDismissOn = require("src/drop_dismiss_on")
 local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
+local Util = require("src/util")
 
 local WatchdogLevel = {}
 
@@ -24,34 +25,11 @@ local function savedLevel(data)
     return 0
 end
 
----@param value any
----@return any
-local function clone(value)
-    if type(value) ~= "table" then return value end
-    local copy = {}
-    for k, v in pairs(value) do
-        copy[k] = clone(v)
-    end
-    return copy
-end
-
----@param a any
----@param b any
----@return boolean
-local function same(a, b)
-    if type(a) ~= type(b) then return false end
-    if type(a) ~= "table" then return a == b end
-    for k, v in pairs(a) do
-        if not same(v, b[k]) then return false end
-    end
-    for k in pairs(b) do
-        if a[k] == nil then return false end
-    end
-    return true
-end
+---@class Watchdog.WalkContext
+---@field variables Watchdog.PresetVariable[]|nil
 
 -- Put the snapshot back. A refusal must not leave a half-applied rewrite in
--- the table the caller still holds. The bytes on disk are a separate question.
+-- the table the caller still holds. restore does not write PersistentDB.
 -- The caller decides not to save.
 ---@param dest table
 ---@param src table
@@ -68,7 +46,7 @@ end
 -- Spawn kind. AddNode would otherwise fill Sticky false and drop a control
 -- whose pin is gone. A level above current refuses before either step writes.
 ---@param data LibNodeGraph.SerializedGraph
----@param layout table|nil
+---@param layout Watchdog.LayoutArray|nil
 ---@param context table|nil
 ---@return boolean|nil
 local function migrate(data, layout, context)
@@ -87,10 +65,14 @@ local function migrate(data, layout, context)
             if n == 1 then
                 DropDismissOn.Apply(data, layout)
             elseif n == 2 then
-                -- Only a Preset or a pack Alert Preset passes its Variable list.
-                -- An Alert key and a pasted Entry pass no context, so no list
-                -- is invented for them.
-                local variables = type(context) == "table" and context.variables or nil
+                -- An Alert key and a pasted Entry pass no context. This step
+                -- does not build a Variable list for them.
+                ---@type Watchdog.PresetVariable[]|nil
+                local variables
+                if type(context) == "table" then
+                    ---@cast context Watchdog.WalkContext
+                    variables = context.variables
+                end
                 RewriteEntitySpawn.Apply(data, variables)
             end
         end
@@ -104,7 +86,7 @@ function WatchdogLevel.Register(registry)
     registry:RegisterMigrate(migrate)
 end
 
--- Doors that do not take a registry (scope load, preset load) use this one.
+-- Scope load and preset load do not take a registry. They use this binding.
 -- main binds the same registry it registers node types on.
 ---@param registry LibNodeGraph.Registry|nil
 function WatchdogLevel.Bind(registry)
@@ -121,15 +103,15 @@ end
 --- "changed" means a step wrote. "same" means the saved level was already current.
 ---@param registry LibNodeGraph.Registry|nil
 ---@param graph LibNodeGraph.SerializedGraph|nil
----@param layout table|nil
----@param context table|nil
+---@param layout Watchdog.LayoutArray|nil
+---@param context Watchdog.WalkContext|nil
 ---@return "skipped"|"refused"|"changed"|"same"
 function WatchdogLevel.Walk(registry, graph, layout, context)
     if registry == nil or type(graph) ~= "table" then
         return "skipped"
     end
-    local beforeGraph = clone(graph)
-    local beforeLayout = clone(layout)
+    local beforeGraph = Util.Clone(graph)
+    local beforeLayout = Util.Clone(layout)
     local accepted = registry:Migrate(graph, layout, context)
     if accepted == false then
         restore(graph, beforeGraph)
@@ -138,7 +120,7 @@ function WatchdogLevel.Walk(registry, graph, layout, context)
         end
         return "refused"
     end
-    if same(graph, beforeGraph) and same(layout, beforeLayout) then
+    if Util.Same(graph, beforeGraph) and Util.Same(layout, beforeLayout) then
         return "same"
     end
     return "changed"

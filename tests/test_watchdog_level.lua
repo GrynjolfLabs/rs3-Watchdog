@@ -416,6 +416,65 @@ function TestWatchdogLevel:testAFailedLegacyCopyDoesNotArm()
     luaunit.assertEquals(PersistentDB:GetString("global"), text)
 end
 
+function TestWatchdogLevel:testARefusedLegacyCopySavesTheGraphAndDoesNotArm()
+    local bucket = legacyBucket()
+    bucket.entries[1].graph.migrations = { Watchdog = 3 }
+    local text = LibNodeGraph.Json.Default.encode(bucket)
+    PersistentDB:SetString("global", text)
+
+    luaunit.assertNil(Store.MigrateScope("global"))
+
+    luaunit.assertEquals(PersistentDB:GetString("global"), text)
+    local saved = untok(PersistentDB:GetString("scope_global_alert_4"))
+    luaunit.assertEquals(saved.version, 1)
+    luaunit.assertEquals(saved.graph.migrations.Watchdog, 3)
+    luaunit.assertEquals(saved.graph.nodes[1].controls.dismissOn, "mouse")
+    luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.entity_spawn")
+    luaunit.assertNil(saved.graph.migrations.LibNodeGraphStd)
+
+    local loaded, unread = Store.LoadScope("global")
+    luaunit.assertEquals(loaded.entries[1].name, "Gate")
+    luaunit.assertNil(loaded.entries[1].graph)
+    luaunit.assertEquals(unread, { "Gate" })
+    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    local again = untok(PersistentDB:GetString("scope_global_alert_4"))
+    luaunit.assertEquals(again.graph.migrations.Watchdog, 3)
+    luaunit.assertEquals(again.graph.nodes[1].controls.dismissOn, "mouse")
+end
+
+function TestWatchdogLevel:testARefusingStdMigrateOnALegacyCopySavesTheGraphAndDoesNotArm()
+    self.registry:RegisterMigrate(function(data)
+        local level = 0
+        if type(data.migrations) == "table" and data.migrations.LibNodeGraphStd ~= nil then
+            level = data.migrations.LibNodeGraphStd
+        end
+        if level > 1 then
+            return false
+        end
+    end)
+    local bucket = legacyBucket()
+    bucket.entries[1].graph.migrations = { LibNodeGraphStd = 9 }
+    local text = LibNodeGraph.Json.Default.encode(bucket)
+    PersistentDB:SetString("global", text)
+
+    luaunit.assertNil(Store.MigrateScope("global"))
+
+    luaunit.assertEquals(PersistentDB:GetString("global"), text)
+    local saved = untok(PersistentDB:GetString("scope_global_alert_4"))
+    luaunit.assertEquals(saved.graph.migrations.LibNodeGraphStd, 9)
+    luaunit.assertNil(saved.graph.migrations.Watchdog)
+    luaunit.assertEquals(saved.graph.nodes[1].controls.dismissOn, "mouse")
+    luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.entity_spawn")
+
+    local loaded, unread = Store.LoadScope("global")
+    luaunit.assertEquals(unread, { "Gate" })
+    luaunit.assertNil(loaded.entries[1].graph)
+    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    local again = untok(PersistentDB:GetString("scope_global_alert_4"))
+    luaunit.assertEquals(again.graph.migrations.LibNodeGraphStd, 9)
+    luaunit.assertNil(again.graph.migrations.Watchdog)
+end
+
 local function spawnPresetGraph()
     return {
         version = 1,
@@ -546,6 +605,44 @@ function TestWatchdogLevel:testAFailedPresetSaveLeavesThePreviousBytes()
     luaunit.assertEquals(PersistentDB:GetString("scope_presets_3"), payloadBefore)
 end
 
+function TestWatchdogLevel:testAFailedPayloadWriteRestoresThePresetIndex()
+    PersistentDB:SetString("scope_presets", token({
+        version = 2,
+        presets = {
+            {
+                id = 3,
+                name = "Old",
+                variables = {
+                    { nodeId = 4, pinName = "nameMatch" },
+                    { nodeId = 4, pinName = "mineOnly" },
+                },
+            },
+        },
+    }))
+    PersistentDB:SetString("scope_presets_3", token({
+        version = 1,
+        graph = spawnPresetGraph(),
+        layout = { { id = 4, x = 1, y = 2 } },
+    }))
+    local indexBefore = PersistentDB:GetString("scope_presets")
+    local payloadBefore = PersistentDB:GetString("scope_presets_3")
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        if key == "scope_presets_3" then return false end
+        return inner(self, key, value)
+    end
+
+    local loaded = Presets.Load()
+
+    luaunit.assertNil(loaded.presets[1].graph)
+    luaunit.assertEquals(loaded.presets[1].variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+        { nodeId = 4, pinName = "mineOnly" },
+    })
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets"), indexBefore)
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets_3"), payloadBefore)
+end
+
 function TestWatchdogLevel:testLegacyPresetsCopyDoesNotWriteTheOldKey()
     local text = LibNodeGraph.Json.Default.encode({
         version = 1,
@@ -589,6 +686,108 @@ function TestWatchdogLevel:testLegacyPresetsCopyDoesNotWriteTheOldKey()
         { nodeId = 4, pinName = "mineOnly" },
         { nodeId = 4, pinName = "count" },
     })
+end
+
+function TestWatchdogLevel:testARefusedLegacyPresetCopySavesTheGraphAndDoesNotOfferIt()
+    local graph = oldGraph()
+    graph.migrations = { Watchdog = 3 }
+    local text = LibNodeGraph.Json.Default.encode({
+        version = 1,
+        presets = {
+            {
+                id = 3,
+                name = "Future",
+                graph = graph,
+                layout = oldLayout(),
+                variables = { { nodeId = 1, pinName = "color" } },
+            },
+        },
+    })
+    PersistentDB:SetString("presets", text)
+
+    luaunit.assertNil(Presets.Migrate())
+
+    luaunit.assertEquals(PersistentDB:GetString("presets"), text)
+    local payload = untok(PersistentDB:GetString("scope_presets_3"))
+    luaunit.assertEquals(payload.version, 1)
+    luaunit.assertEquals(payload.graph.migrations.Watchdog, 3)
+    luaunit.assertEquals(payload.graph.nodes[1].controls.dismissOn, "mouse")
+    luaunit.assertEquals(payload.graph.nodes[2].type, "trigger.entity_spawn")
+
+    local loaded = Presets.Load()
+    luaunit.assertEquals(loaded.presets[1].name, "Future")
+    luaunit.assertNil(loaded.presets[1].graph)
+    luaunit.assertEquals(loaded.presets[1].variables, {
+        { nodeId = 1, pinName = "color" },
+    })
+    local entry = PresetCopy.Instantiate(Store.Empty(), 3, self.registry, nil)
+    luaunit.assertNil(entry)
+    local again = untok(PersistentDB:GetString("scope_presets_3"))
+    luaunit.assertEquals(again.graph.migrations.Watchdog, 3)
+    luaunit.assertEquals(again.graph.nodes[1].controls.dismissOn, "mouse")
+end
+
+function TestWatchdogLevel:testARefusingStdMigrateOnALegacyPresetSavesTheGraphAndDoesNotOfferIt()
+    self.registry:RegisterMigrate(function(data)
+        local level = 0
+        if type(data.migrations) == "table" and data.migrations.LibNodeGraphStd ~= nil then
+            level = data.migrations.LibNodeGraphStd
+        end
+        if level > 1 then
+            return false
+        end
+    end)
+    local text = LibNodeGraph.Json.Default.encode({
+        version = 1,
+        presets = {
+            {
+                id = 3,
+                name = "Future",
+                graph = {
+                    version = 1,
+                    migrations = { LibNodeGraphStd = 9 },
+                    nodes = {
+                        {
+                            id = 4,
+                            type = "trigger.entity_spawn",
+                            controls = { kind = "npc", mineOnly = true },
+                        },
+                    },
+                    connections = {},
+                },
+                layout = { { id = 4, x = 8, y = 9 } },
+                variables = {
+                    { nodeId = 4, pinName = "mineOnly" },
+                    { nodeId = 4, pinName = "nameMatch" },
+                },
+            },
+        },
+    })
+    PersistentDB:SetString("presets", text)
+
+    luaunit.assertNil(Presets.Migrate())
+
+    luaunit.assertEquals(PersistentDB:GetString("presets"), text)
+    local payload = untok(PersistentDB:GetString("scope_presets_3"))
+    luaunit.assertEquals(payload.graph.migrations.LibNodeGraphStd, 9)
+    luaunit.assertNil(payload.graph.migrations.Watchdog)
+    luaunit.assertEquals(payload.graph.nodes[1].type, "trigger.entity_spawn")
+    luaunit.assertEquals(payload.graph.nodes[1].controls.kind, "npc")
+    local index = untok(PersistentDB:GetString("scope_presets"))
+    luaunit.assertEquals(index.presets[1].variables, {
+        { nodeId = 4, pinName = "mineOnly" },
+        { nodeId = 4, pinName = "nameMatch" },
+    })
+
+    local loaded = Presets.Load()
+    luaunit.assertEquals(loaded.presets[1].name, "Future")
+    luaunit.assertNil(loaded.presets[1].graph)
+    luaunit.assertEquals(loaded.presets[1].variables, {
+        { nodeId = 4, pinName = "mineOnly" },
+        { nodeId = 4, pinName = "nameMatch" },
+    })
+    local entry = PresetCopy.Instantiate(Store.Empty(), 3, self.registry, nil)
+    luaunit.assertNil(entry)
 end
 
 function TestWatchdogLevel:testPackAlertPresetDropsARemovedMarkAndStoresLevelTwo()
@@ -705,12 +904,15 @@ function TestWatchdogLevel:testAnOlderSchemaImports()
 end
 
 function TestWatchdogLevel:testANewerSchemaIsRefusedBeforeTheWalk()
-    local walked = false
-    self.registry:RegisterMigrate(function()
-        walked = true
-        return true
-    end)
     local doc = Store.Empty()
+    doc.entries[1] = {
+        id = 1,
+        kind = "alert",
+        name = "Stay",
+        enabled = true,
+        graph = oldGraph(),
+        layout = oldLayout(),
+    }
     local text = LibNodeGraph.Json.Default.encode({
         schemaVersion = 2,
         pluginVersion = "9.9.9",
@@ -728,6 +930,9 @@ function TestWatchdogLevel:testANewerSchemaIsRefusedBeforeTheWalk()
     local ok = Export.Import(doc, text, { registry = self.registry })
 
     luaunit.assertFalse(ok)
-    luaunit.assertEquals(doc.entries, {})
-    luaunit.assertFalse(walked)
+    luaunit.assertEquals(#doc.entries, 1)
+    luaunit.assertEquals(doc.entries[1].name, "Stay")
+    luaunit.assertEquals(doc.entries[1].graph.nodes[1].controls.dismissOn, "mouse")
+    luaunit.assertEquals(doc.entries[1].graph.nodes[2].type, "trigger.entity_spawn")
+    luaunit.assertNil(doc.entries[1].graph.migrations)
 end

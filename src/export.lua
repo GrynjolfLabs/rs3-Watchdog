@@ -208,8 +208,8 @@ local function materializeEntry(doc, used, exportEntry)
     }
 end
 
--- The schema gate already ran. Only the minted paste is walked. Entries that
--- were already in the scope are not in this list.
+-- The schema gate already ran. migrateEntries walks only the minted paste.
+-- Entries that were already in the scope are not in this list.
 ---@param version integer|nil
 ---@param entries Watchdog.Entry[]
 ---@param registry LibNodeGraph.Registry|nil
@@ -222,7 +222,7 @@ local function migrateEntries(version, entries, registry)
             if type(entry) == "table" then
                 if entry.kind == "alert" and type(entry.graph) == "table" then
                     -- No Variable list on a paste. A refusal puts the saved
-                    -- graph back, so a newer level is appended unchanged.
+                    -- graph back. Import appends that entry unchanged.
                     WatchdogLevel.Walk(registry, entry.graph, entry.layout, nil)
                 end
                 if entry.children ~= nil then

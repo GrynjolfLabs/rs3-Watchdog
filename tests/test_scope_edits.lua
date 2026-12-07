@@ -803,8 +803,7 @@ function TestScopeEdits:testAFailedCreateThatStoredNothingIsSavedOnClose()
     luaunit.assertEquals(#loaded.entries[2].graph.nodes, 0)
 end
 
--- The new alerts stay armed for this session. The tree write is still owed,
--- so the next save of one of them names every imported alert.
+-- The import does not arm. The next save of that entry still writes the tree.
 function TestScopeEdits:testAFailedImportOnASplitScopeIsStoredWhenAnAlertIsSavedAgain()
     local id = self:seedAlert("Horn", true)
     self:splitGlobal()
@@ -823,16 +822,13 @@ function TestScopeEdits:testAFailedImportOnASplitScopeIsStoredWhenAnAlertIsSaved
     luaunit.assertEquals(imported, false)
     luaunit.assertEquals(reasons, { "failed" })
     luaunit.assertEquals(#self.doc.entries, 2)
-    luaunit.assertEquals(#self.runtime.alerts, 2)
+    luaunit.assertEquals(#self.runtime.alerts, 1)
     luaunit.assertEquals(#Store.LoadScope("global").entries, 1)
 
     PersistentDB.SetString = inner
     local created = self.doc.entries[2].id
     self.edits:NoteSaved("global")
-    local graph
-    for _, alert in ipairs(self.runtime.alerts) do
-        if alert.id == created then graph = alert.graph end
-    end
+    local graph = LibNodeGraph.Deserialize(self.doc.entries[2].graph, self.registry)
     graph:AddNode("fixture.trigger")
     self.edits:Autosave("global", created, graph, {})
 
@@ -841,6 +837,55 @@ function TestScopeEdits:testAFailedImportOnASplitScopeIsStoredWhenAnAlertIsSaved
     luaunit.assertEquals(loaded.entries[1].name, "Horn")
     luaunit.assertEquals(loaded.entries[2].name, "Horn")
     luaunit.assertEquals(#loaded.entries[2].graph.nodes, 2)
+end
+
+function TestScopeEdits:testAFailedImportDoesNotArmAndLeavesTheKeys()
+    local id = self:seedAlert("Horn", true)
+    self:splitGlobal()
+    local scopeBefore = PersistentDB:GetString("scope_global")
+    local alertBefore = PersistentDB:GetString("scope_global_alert_" .. tostring(id))
+    local _, exported, text = self.edits:ExportEntries("global", { id })
+    luaunit.assertEquals(exported, true)
+    local armed = #self.runtime.alerts
+    function PersistentDB:SetString()
+        return false
+    end
+
+    local _, imported = self.edits:ImportJson("global", text)
+
+    luaunit.assertEquals(imported, false)
+    luaunit.assertEquals(#self.runtime.alerts, armed)
+    luaunit.assertEquals(#self.list, armed)
+    luaunit.assertEquals(PersistentDB:GetString("scope_global"), scopeBefore)
+    luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_" .. tostring(id)), alertBefore)
+end
+
+function TestScopeEdits:testAFailedPackCopyDoesNotArmAndLeavesTheKeys()
+    local id = self:seedAlert("Horn", true)
+    self:splitGlobal()
+    local scopeBefore = PersistentDB:GetString("scope_global")
+    local alertBefore = PersistentDB:GetString("scope_global_alert_" .. tostring(id))
+    local armed = #self.runtime.alerts
+    function PersistentDB:SetString()
+        return false
+    end
+    local graph = LibNodeGraph.NewGraph(self.registry)
+    graph:AddNode("fixture.trigger")
+    local snapshot = {
+        name = "Pack Siren",
+        graph = LibNodeGraph.Serialize(graph),
+        layout = {},
+        variables = {},
+    }
+
+    local _, created, err = self.edits:CreateFromAlertPreset("global", snapshot, nil)
+
+    luaunit.assertNil(created)
+    luaunit.assertNotNil(err)
+    luaunit.assertEquals(#self.runtime.alerts, armed)
+    luaunit.assertEquals(#self.list, armed)
+    luaunit.assertEquals(PersistentDB:GetString("scope_global"), scopeBefore)
+    luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_" .. tostring(id)), alertBefore)
 end
 
 -- A scope that does not yet have its new key retries through PersistScope.

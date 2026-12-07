@@ -60,6 +60,32 @@ function Util.RoundHalfAway(n)
     return -math.floor(-n + 0.5)
 end
 
+---@param value any
+---@return any
+function Util.Clone(value)
+    if type(value) ~= "table" then return value end
+    local copy = {}
+    for k, v in pairs(value) do
+        copy[k] = Util.Clone(v)
+    end
+    return copy
+end
+
+---@param a any
+---@param b any
+---@return boolean
+function Util.Same(a, b)
+    if type(a) ~= type(b) then return false end
+    if type(a) ~= "table" then return a == b end
+    for k, v in pairs(a) do
+        if not Util.Same(v, b[k]) then return false end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then return false end
+    end
+    return true
+end
+
 -- RestrictedAreas owns the area predicate.
 ---@return boolean
 function Util.PlayerIsRestricted()

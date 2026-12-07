@@ -590,24 +590,27 @@ end
 
 -- Dismiss On and a fixed Entity Spawn kind are read here, on the saved
 -- document, before RestoreAll deserializes. The registered walk is the only
--- rewrite. A graph the walk changes is written back before the caller arms
--- it. A refusal or a failed write drops the in-memory graph so that alert
--- does not fire, and the previous bytes stay where they were.
--- `identity` nil walks without saving. That is the legacy bucket, which is
--- not written back. The startup copy saves the new alert keys instead.
+-- rewrite. migrateSavedGraphs writes a changed graph back before the caller
+-- arms it. When identity is set, migrateSavedGraphs drops the in-memory
+-- graph after a refusal or a failed write, so that alert does not fire.
+-- The previous bytes stay where they were.
+-- When identity is nil, the walk does not save. That path is the legacy bucket.
+-- This function does not write it back. The startup copy saves the new alert keys.
 ---@param entries Watchdog.Entry[]|nil
 ---@param identity string|nil
 local function migrateSavedGraphs(entries, identity)
     local registry = WatchdogLevel.Bound()
     if registry == nil then return end
-    local function settle(list)
+    local function migrateEntries(list)
         for _, entry in ipairs(list or {}) do
             if type(entry) == "table" then
                 if entry.kind == "alert" and type(entry.graph) == "table" then
                     local result = WatchdogLevel.Walk(registry, entry.graph, entry.layout, nil)
                     if result == "refused" then
-                        entry.graph = nil
-                        entry.layout = nil
+                        if identity ~= nil then
+                            entry.graph = nil
+                            entry.layout = nil
+                        end
                     elseif result == "changed" and identity ~= nil then
                         local ok = Store.SaveAlert(identity, entry)
                         if not ok then
@@ -617,12 +620,12 @@ local function migrateSavedGraphs(entries, identity)
                     end
                 end
                 if entry.children ~= nil then
-                    settle(entry.children)
+                    migrateEntries(entry.children)
                 end
             end
         end
     end
-    settle(entries)
+    migrateEntries(entries)
 end
 
 -- A tag-only name would draw a blank row.
@@ -852,16 +855,16 @@ local function attachAlertGraphs(identity, entries)
             end
             local payload = got and decodeToken(text) or nil
             if payload ~= nil then
-                local integer = DocIntegers.classify(payload.version, ALERT_DOC_VERSION)
-                -- Stamp before the in-memory graph is rewritten, so the saved
-                -- graph and layout stay the ones this key already had.
-                if integer == "below" and key ~= nil then
+                local relation = DocIntegers.classify(payload.version, ALERT_DOC_VERSION)
+                -- Stamp the key before Walk rewrites the in-memory graph, so
+                -- the saved graph and layout stay the ones this key already had.
+                if relation == "below" and key ~= nil then
                     payload.version = ALERT_DOC_VERSION
                     if writeToken(key, payload) then
-                        integer = "current"
+                        relation = "current"
                     end
                 end
-                if integer == "current" and type(payload.graph) == "table" then
+                if relation == "current" and type(payload.graph) == "table" then
                     entry.graph = payload.graph
                     entry.layout = payload.layout
                 elseif key ~= nil then
@@ -1084,8 +1087,9 @@ function Store.LoadScope(identity)
     if type(text) ~= "string" or text == "" then
         if legacyIdentity(identity) then
             local doc = Store.LoadKey(identity)
-            -- The split key is still absent, so the startup copy did not save.
-            -- Arming this walk would fire graphs the next launch does not trust.
+            -- Do not walk this copy. The next launch will not arm these graphs,
+            -- because the startup copy did not save the split keys. Those graphs
+            -- would fire.
             if WatchdogLevel.Bound() ~= nil then
                 local unread = {}
                 local function disarm(entries)
@@ -1116,14 +1120,14 @@ function Store.LoadScope(identity)
         blockKey(key)
         return Store.Empty(), nil, "unreadable"
     end
-    local integer = DocIntegers.classify(payload.version, SCOPE_DOC_VERSION)
-    if integer == "above" or integer == "missing" then
+    local relation = DocIntegers.classify(payload.version, SCOPE_DOC_VERSION)
+    if relation == "above" or relation == "missing" then
         blockKey(key)
         return Store.Empty(), nil, "unreadable"
     end
     -- Stamp before attach clears graphs on the same tables. The write is the
     -- integer only. Entries are already the ones that were on disk.
-    if integer == "below" then
+    if relation == "below" then
         payload.version = SCOPE_DOC_VERSION
         writeToken(key, payload)
     end

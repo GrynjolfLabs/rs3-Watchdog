@@ -138,9 +138,10 @@ end
 
 -- Legacy `presets` is one version-1 document. A missing key is an empty library.
 -- Unreadable JSON, or any version other than 1, is reported and left on disk.
+---@param dropRefused boolean|nil
 ---@return Watchdog.PresetDoc|nil doc
 ---@return string|nil err
-local function loadLegacy()
+local function loadLegacy(dropRefused)
     local got, text, getErr = readString(DB_KEY)
     if not got then
         report("presets document unreadable, left on disk - " .. tostring(getErr))
@@ -172,12 +173,16 @@ local function loadLegacy()
         if type(preset) == "table" and type(preset.graph) == "table" then
             local registry = WatchdogLevel.Bound()
             if registry ~= nil then
+                local variablesBefore = Util.Clone(preset.variables)
                 local result = WatchdogLevel.Walk(
                     registry, preset.graph, preset.layout,
                     { variables = preset.variables })
                 if result == "refused" then
-                    preset.graph = nil
-                    preset.layout = nil
+                    preset.variables = variablesBefore
+                    if dropRefused ~= false then
+                        preset.graph = nil
+                        preset.layout = nil
+                    end
                 end
             end
         end
@@ -185,34 +190,8 @@ local function loadLegacy()
     return doc, nil
 end
 
----@param value any
----@return any
-local function cloneValue(value)
-    if type(value) ~= "table" then return value end
-    local copy = {}
-    for k, v in pairs(value) do
-        copy[k] = cloneValue(v)
-    end
-    return copy
-end
-
----@param a any
----@param b any
----@return boolean
-local function sameValue(a, b)
-    if type(a) ~= type(b) then return false end
-    if type(a) ~= "table" then return a == b end
-    for k, v in pairs(a) do
-        if not sameValue(v, b[k]) then return false end
-    end
-    for k in pairs(b) do
-        if a[k] == nil then return false end
-    end
-    return true
-end
-
--- Assigned below. The index stamp runs before the row loop, and a changed
--- graph is written after the walk.
+-- The index stamp runs before the row loop. putPayload writes a changed
+-- graph after the walk.
 local putPayload, putIndex, putToken
 
 ---@param text string
@@ -223,14 +202,14 @@ local function loadIndex(text)
         blockIndex("presets document unreadable, left on disk")
         return Presets.Empty()
     end
-    local integer = DocIntegers.classify(index.version, INDEX_VERSION)
-    if integer == "above" or integer == "missing" then
+    local relation = DocIntegers.classify(index.version, INDEX_VERSION)
+    if relation == "above" or relation == "missing" then
         blockIndex("presets document unreadable, left on disk")
         return Presets.Empty()
     end
     -- Write the stored rows back unchanged. Stripping a name only
     -- changes the copy the session uses.
-    if integer == "below" then
+    if relation == "below" then
         index.version = INDEX_VERSION
         putToken(INDEX_KEY, index)
     end
@@ -249,23 +228,23 @@ local function loadIndex(text)
             local got, payloadText = readString(payloadKey(row.id))
             local payload = got and decodeToken(payloadText) or nil
             -- A payload this build does not understand stays on disk. The index
-            -- row stays so a later list edit does not drop it. A lower integer
-            -- is stamped before the in-memory graph is rewritten.
+            -- row stays so a later list edit does not drop it. loadIndex stamps
+            -- a lower integer before Walk rewrites the in-memory graph.
             if payload ~= nil then
-                local payloadInteger = DocIntegers.classify(payload.version, PAYLOAD_VERSION)
-                if payloadInteger == "below" then
+                local payloadRelation = DocIntegers.classify(payload.version, PAYLOAD_VERSION)
+                if payloadRelation == "below" then
                     payload.version = PAYLOAD_VERSION
                     if putToken(payloadKey(row.id), payload) then
-                        payloadInteger = "current"
+                        payloadRelation = "current"
                     end
                 end
-                if payloadInteger == "current" and type(payload.graph) == "table" then
+                if payloadRelation == "current" and type(payload.graph) == "table" then
                     preset.graph = payload.graph
                     preset.layout = payload.layout
                     local registry = WatchdogLevel.Bound()
                     if registry ~= nil then
-                        local variablesBefore = cloneValue(preset.variables)
-                        local layoutBefore = cloneValue(preset.layout)
+                        local variablesBefore = Util.Clone(preset.variables)
+                        local layoutBefore = Util.Clone(preset.layout)
                         -- variables live on the index row; the graph lives in the payload.
                         local result = WatchdogLevel.Walk(
                             registry, preset.graph, preset.layout,
@@ -280,7 +259,7 @@ local function loadIndex(text)
                                 variablesBefore = variablesBefore,
                                 layoutBefore = layoutBefore,
                             }
-                            if sameValue(preset.variables, variablesBefore) then
+                            if Util.Same(preset.variables, variablesBefore) then
                                 graphOnly[#graphOnly + 1] = item
                             else
                                 withMarks[#withMarks + 1] = item
@@ -292,31 +271,61 @@ local function loadIndex(text)
             doc.presets[#doc.presets + 1] = preset
         end
     end
+    local function dropPayload(item)
+        item.preset.graph = nil
+        item.preset.layout = item.layoutBefore
+    end
+
     -- Marks live on the index. Write that before the payloads when a mark
     -- changed, so a failed index write leaves the previous payload bytes.
+    local indexBefore
     if #withMarks > 0 then
+        local _, previous = readString(INDEX_KEY)
+        indexBefore = previous
         local ok = putIndex(doc)
         if not ok then
             for _, item in ipairs(withMarks) do
-                item.preset.graph = nil
-                item.preset.layout = item.layoutBefore
+                dropPayload(item)
                 item.preset.variables = item.variablesBefore
             end
             withMarks = {}
+            indexBefore = nil
         end
+    end
+    local function storeChangedPayload(item)
+        local ok = putPayload(item.preset)
+        if not ok then dropPayload(item) end
+        return ok
     end
     for _, item in ipairs(graphOnly) do
-        local ok = putPayload(item.preset)
-        if not ok then
-            item.preset.graph = nil
-            item.preset.layout = item.layoutBefore
+        storeChangedPayload(item)
+    end
+    local writtenPayloads = {}
+    local payloadFailed = false
+    for _, item in ipairs(withMarks) do
+        local key = payloadKey(item.preset.id)
+        local _, previous = readString(key)
+        if storeChangedPayload(item) then
+            writtenPayloads[#writtenPayloads + 1] = { key = key, text = previous }
+        else
+            payloadFailed = true
+            break
         end
     end
-    for _, item in ipairs(withMarks) do
-        local ok = putPayload(item.preset)
-        if not ok then
-            item.preset.graph = nil
-            item.preset.layout = item.layoutBefore
+    if payloadFailed and type(indexBefore) == "string" and PersistentDB ~= nil then
+        local restoredOk, stored = pcall(function()
+            return PersistentDB:SetString(INDEX_KEY, indexBefore)
+        end)
+        if restoredOk and stored == true then
+            for _, saved in ipairs(writtenPayloads) do
+                if type(saved.text) == "string" then
+                    pcall(function() PersistentDB:SetString(saved.key, saved.text) end)
+                end
+            end
+            for _, item in ipairs(withMarks) do
+                item.preset.variables = item.variablesBefore
+                dropPayload(item)
+            end
         end
     end
     return doc
@@ -550,7 +559,7 @@ function Presets.Migrate()
     if not legacyGot or type(legacy) ~= "string" or legacy == "" then
         return nil
     end
-    local doc = loadLegacy()
+    local doc = loadLegacy(false)
     if doc == nil then
         report("could not migrate presets")
         return { reason = "failed" }
