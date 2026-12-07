@@ -3,8 +3,7 @@
 
 local Store = require("src/store")
 local Presets = require("src/presets")
-local DropDismissOn = require("src/drop_dismiss_on")
-local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
+local WatchdogLevel = require("src/watchdog_level")
 local ControlKinds = require("src/ui/control_kinds")
 local Text = require("src/text")
 local NumberField = require("src/ui/widgets/number_field")
@@ -208,11 +207,16 @@ function PresetCopy.InstantiateSnapshot(bucket, snapshot, registry, answers)
     if type(snapshot) ~= "table" then
         return nil, nil, nil, "Could not copy the preset graph."
     end
-    -- Pack snapshots are not read by Presets.Load. Rewrite the saved graph
-    -- before Deserialize fills Sticky false and drops a removed Dismiss On.
+    -- Pack snapshots are not read by Presets.Load. Walk before Deserialize
+    -- fills Sticky false and drops a removed Dismiss On. Deserialize runs the
+    -- same walk again, and the level is already current so the steps do not.
     if type(snapshot.graph) == "table" then
-        snapshot.layout = DropDismissOn.Apply(snapshot.graph, snapshot.layout)
-        RewriteEntitySpawn.Apply(snapshot.graph, snapshot.variables)
+        local result = WatchdogLevel.Walk(
+            registry, snapshot.graph, snapshot.layout,
+            { variables = snapshot.variables })
+        if result == "refused" then
+            return nil, nil, nil, "Could not copy the preset graph."
+        end
     end
     return copyGraph(
         bucket, snapshot.name, snapshot.graph, snapshot.layout, snapshot.variables,

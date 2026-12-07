@@ -6,8 +6,7 @@
 local ControlKinds = require("src/ui/control_kinds")
 local Util = require("src/util")
 local Text = require("src/text")
-local DropDismissOn = require("src/drop_dismiss_on")
-local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
+local WatchdogLevel = require("src/watchdog_level")
 local Compress = require("src/compress")
 
 local Presets = {}
@@ -167,14 +166,52 @@ local function loadLegacy()
         if type(preset) == "table" and type(preset.name) == "string" then
             preset.name = strippedName(preset.name)
         end
-        -- Same raw document Instantiate reads. It does not migrate a second time.
+        -- Same raw document Instantiate reads. The walk records level 2 here,
+        -- so Deserialize does not run the steps again.
         if type(preset) == "table" and type(preset.graph) == "table" then
-            preset.layout = DropDismissOn.Apply(preset.graph, preset.layout)
-            RewriteEntitySpawn.Apply(preset.graph, preset.variables)
+            local registry = WatchdogLevel.Bound()
+            if registry ~= nil then
+                local result = WatchdogLevel.Walk(
+                    registry, preset.graph, preset.layout,
+                    { variables = preset.variables })
+                if result == "refused" then
+                    preset.graph = nil
+                    preset.layout = nil
+                end
+            end
         end
     end
     return doc, nil
 end
+
+---@param value any
+---@return any
+local function cloneValue(value)
+    if type(value) ~= "table" then return value end
+    local copy = {}
+    for k, v in pairs(value) do
+        copy[k] = cloneValue(v)
+    end
+    return copy
+end
+
+---@param a any
+---@param b any
+---@return boolean
+local function sameValue(a, b)
+    if type(a) ~= type(b) then return false end
+    if type(a) ~= "table" then return a == b end
+    for k, v in pairs(a) do
+        if not sameValue(v, b[k]) then return false end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then return false end
+    end
+    return true
+end
+
+-- Assigned below. loadIndex runs after that assignment.
+local putPayload, putIndex
 
 ---@param text string
 ---@return Watchdog.PresetDoc doc
@@ -185,6 +222,8 @@ local function loadIndex(text)
         return Presets.Empty()
     end
     local doc = Presets.Empty()
+    local graphOnly = {}
+    local withMarks = {}
     for _, row in ipairs(index.presets) do
         if type(row) == "table" and type(row.id) == "number" then
             local preset = {
@@ -200,11 +239,61 @@ local function loadIndex(text)
             -- row stays so a later list edit does not drop it.
             if payload ~= nil and payload.version == PAYLOAD_VERSION and type(payload.graph) == "table" then
                 preset.graph = payload.graph
-                preset.layout = DropDismissOn.Apply(payload.graph, payload.layout)
-                -- variables live on the index row; the graph lives in the payload.
-                RewriteEntitySpawn.Apply(payload.graph, preset.variables)
+                preset.layout = payload.layout
+                local registry = WatchdogLevel.Bound()
+                if registry ~= nil then
+                    local variablesBefore = cloneValue(preset.variables)
+                    local layoutBefore = cloneValue(preset.layout)
+                    -- variables live on the index row; the graph lives in the payload.
+                    local result = WatchdogLevel.Walk(
+                        registry, preset.graph, preset.layout,
+                        { variables = preset.variables })
+                    if result == "refused" then
+                        preset.graph = nil
+                        preset.layout = layoutBefore
+                        preset.variables = variablesBefore
+                    elseif result == "changed" then
+                        local item = {
+                            preset = preset,
+                            variablesBefore = variablesBefore,
+                            layoutBefore = layoutBefore,
+                        }
+                        if sameValue(preset.variables, variablesBefore) then
+                            graphOnly[#graphOnly + 1] = item
+                        else
+                            withMarks[#withMarks + 1] = item
+                        end
+                    end
+                end
             end
             doc.presets[#doc.presets + 1] = preset
+        end
+    end
+    -- Marks live on the index. Write that before the payloads when a mark
+    -- changed, so a failed index write leaves the previous payload bytes.
+    if #withMarks > 0 then
+        local ok = putIndex(doc)
+        if not ok then
+            for _, item in ipairs(withMarks) do
+                item.preset.graph = nil
+                item.preset.layout = item.layoutBefore
+                item.preset.variables = item.variablesBefore
+            end
+            withMarks = {}
+        end
+    end
+    for _, item in ipairs(graphOnly) do
+        local ok = putPayload(item.preset)
+        if not ok then
+            item.preset.graph = nil
+            item.preset.layout = item.layoutBefore
+        end
+    end
+    for _, item in ipairs(withMarks) do
+        local ok = putPayload(item.preset)
+        if not ok then
+            item.preset.graph = nil
+            item.preset.layout = item.layoutBefore
         end
     end
     return doc
@@ -314,7 +403,7 @@ end
 ---@param preset Watchdog.Preset
 ---@return boolean
 ---@return "size"|"failed"|nil reason
-local function putPayload(preset)
+function putPayload(preset)
     return putToken(payloadKey(preset.id), {
         version = PAYLOAD_VERSION,
         graph = preset.graph,
@@ -325,7 +414,7 @@ end
 ---@param doc Watchdog.PresetDoc
 ---@return boolean
 ---@return "size"|"failed"|nil reason
-local function putIndex(doc)
+function putIndex(doc)
     local rows = {}
     for i, preset in ipairs(doc.presets or {}) do
         rows[i] = {

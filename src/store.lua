@@ -16,8 +16,7 @@
 
 local Util = require("src/util")
 local Text = require("src/text")
-local DropDismissOn = require("src/drop_dismiss_on")
-local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
+local WatchdogLevel = require("src/watchdog_level")
 local Compress = require("src/compress")
 
 local Store = {}
@@ -589,13 +588,40 @@ local function moveInfoboxAnchor(doc)
 end
 
 -- Dismiss On and a fixed Entity Spawn kind are read here, on the saved
--- document, before RestoreAll deserializes. A missing Sticky is still missing
--- at this point; AddNode would fill it false, and it would drop a control
--- whose pin is gone.
+-- document, before RestoreAll deserializes. The registered walk is the only
+-- rewrite. A graph the walk changes is written back before the caller arms
+-- it. A refusal or a failed write drops the in-memory graph so that alert
+-- does not fire, and the previous bytes stay where they were.
+-- `identity` nil walks without saving. That is the legacy bucket, which is
+-- not written back. The startup copy saves the new alert keys instead.
 ---@param entries Watchdog.Entry[]|nil
-local function migrateSavedGraphs(entries)
-    DropDismissOn.ApplyEntries(entries)
-    RewriteEntitySpawn.ApplyEntries(entries)
+---@param identity string|nil
+local function migrateSavedGraphs(entries, identity)
+    local registry = WatchdogLevel.Bound()
+    if registry == nil then return end
+    local function settle(list)
+        for _, entry in ipairs(list or {}) do
+            if type(entry) == "table" then
+                if entry.kind == "alert" and type(entry.graph) == "table" then
+                    local result = WatchdogLevel.Walk(registry, entry.graph, entry.layout, nil)
+                    if result == "refused" then
+                        entry.graph = nil
+                        entry.layout = nil
+                    elseif result == "changed" and identity ~= nil then
+                        local ok = Store.SaveAlert(identity, entry)
+                        if not ok then
+                            entry.graph = nil
+                            entry.layout = nil
+                        end
+                    end
+                end
+                if entry.children ~= nil then
+                    settle(entry.children)
+                end
+            end
+        end
+    end
+    settle(entries)
 end
 
 -- A tag-only name would draw a blank row.
@@ -1043,7 +1069,31 @@ function Store.LoadScope(identity)
     end
     if type(text) ~= "string" or text == "" then
         if legacyIdentity(identity) then
-            return Store.LoadKey(identity)
+            local doc = Store.LoadKey(identity)
+            -- The split key is still absent, so the startup copy did not save.
+            -- Arming this walk would fire graphs the next launch does not trust.
+            if WatchdogLevel.Bound() ~= nil then
+                local unread = {}
+                local function disarm(entries)
+                    for _, entry in ipairs(entries or {}) do
+                        if type(entry) == "table" then
+                            if entry.kind == "alert" and type(entry.graph) == "table" then
+                                unread[#unread + 1] = entry.name or "Alert"
+                                entry.graph = nil
+                                entry.layout = nil
+                            end
+                            if entry.children ~= nil then
+                                disarm(entry.children)
+                            end
+                        end
+                    end
+                end
+                disarm(doc.entries)
+                if #unread > 0 then
+                    return doc, unread
+                end
+            end
+            return doc
         end
         return Store.Empty()
     end
@@ -1054,7 +1104,7 @@ function Store.LoadScope(identity)
     end
     attachAlertGraphs(identity, payload.entries)
     stripEntryNames(payload.entries)
-    migrateSavedGraphs(payload.entries)
+    migrateSavedGraphs(payload.entries, identity)
     local unread = {}
     local function collectUnread(entries)
         for _, entry in ipairs(entries or {}) do

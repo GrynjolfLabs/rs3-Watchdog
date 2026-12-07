@@ -51,6 +51,7 @@ function TestMainTiming:setUp()
 end
 
 function TestMainTiming:tearDown()
+    require("src/watchdog_level").Bind(nil)
     if Watchdog and Watchdog.Stop then Watchdog.Stop() end
     for _, name in ipairs(globals) do _G[name] = self.saved[name] end
 end
