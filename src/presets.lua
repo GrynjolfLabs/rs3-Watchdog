@@ -8,6 +8,7 @@ local Util = require("src/util")
 local Text = require("src/text")
 local WatchdogLevel = require("src/watchdog_level")
 local Compress = require("src/compress")
+local DocIntegers = require("src/doc_integers")
 
 local Presets = {}
 
@@ -24,8 +25,8 @@ local MARKABLE_WIDGET = {
 local DB_KEY = "presets"
 local DOC_VERSION = 1
 local INDEX_KEY = "scope_presets"
-local INDEX_VERSION = 2
-local PAYLOAD_VERSION = 1
+local INDEX_VERSION = DocIntegers.index
+local PAYLOAD_VERSION = DocIntegers.snapshot
 -- PersistentDB leaves the previous bytes when the stored token is longer than this.
 local TOKEN_CAP = 131070
 local onSaveFailed
@@ -210,16 +211,28 @@ local function sameValue(a, b)
     return true
 end
 
--- Assigned below. loadIndex runs after that assignment.
-local putPayload, putIndex
+-- Assigned below. The index stamp runs before the row loop, and a changed
+-- graph is written after the walk.
+local putPayload, putIndex, putToken
 
 ---@param text string
 ---@return Watchdog.PresetDoc doc
 local function loadIndex(text)
     local index = decodeToken(text)
-    if index == nil or index.version ~= INDEX_VERSION or type(index.presets) ~= "table" then
+    if index == nil or type(index.presets) ~= "table" then
         blockIndex("presets document unreadable, left on disk")
         return Presets.Empty()
+    end
+    local integer = DocIntegers.classify(index.version, INDEX_VERSION)
+    if integer == "above" or integer == "missing" then
+        blockIndex("presets document unreadable, left on disk")
+        return Presets.Empty()
+    end
+    -- Write the stored rows back unchanged. Stripping a name only
+    -- changes the copy the session uses.
+    if integer == "below" then
+        index.version = INDEX_VERSION
+        putToken(INDEX_KEY, index)
     end
     local doc = Presets.Empty()
     local graphOnly = {}
@@ -236,32 +249,42 @@ local function loadIndex(text)
             local got, payloadText = readString(payloadKey(row.id))
             local payload = got and decodeToken(payloadText) or nil
             -- A payload this build does not understand stays on disk. The index
-            -- row stays so a later list edit does not drop it.
-            if payload ~= nil and payload.version == PAYLOAD_VERSION and type(payload.graph) == "table" then
-                preset.graph = payload.graph
-                preset.layout = payload.layout
-                local registry = WatchdogLevel.Bound()
-                if registry ~= nil then
-                    local variablesBefore = cloneValue(preset.variables)
-                    local layoutBefore = cloneValue(preset.layout)
-                    -- variables live on the index row; the graph lives in the payload.
-                    local result = WatchdogLevel.Walk(
-                        registry, preset.graph, preset.layout,
-                        { variables = preset.variables })
-                    if result == "refused" then
-                        preset.graph = nil
-                        preset.layout = layoutBefore
-                        preset.variables = variablesBefore
-                    elseif result == "changed" then
-                        local item = {
-                            preset = preset,
-                            variablesBefore = variablesBefore,
-                            layoutBefore = layoutBefore,
-                        }
-                        if sameValue(preset.variables, variablesBefore) then
-                            graphOnly[#graphOnly + 1] = item
-                        else
-                            withMarks[#withMarks + 1] = item
+            -- row stays so a later list edit does not drop it. A lower integer
+            -- is stamped before the in-memory graph is rewritten.
+            if payload ~= nil then
+                local payloadInteger = DocIntegers.classify(payload.version, PAYLOAD_VERSION)
+                if payloadInteger == "below" then
+                    payload.version = PAYLOAD_VERSION
+                    if putToken(payloadKey(row.id), payload) then
+                        payloadInteger = "current"
+                    end
+                end
+                if payloadInteger == "current" and type(payload.graph) == "table" then
+                    preset.graph = payload.graph
+                    preset.layout = payload.layout
+                    local registry = WatchdogLevel.Bound()
+                    if registry ~= nil then
+                        local variablesBefore = cloneValue(preset.variables)
+                        local layoutBefore = cloneValue(preset.layout)
+                        -- variables live on the index row; the graph lives in the payload.
+                        local result = WatchdogLevel.Walk(
+                            registry, preset.graph, preset.layout,
+                            { variables = preset.variables })
+                        if result == "refused" then
+                            preset.graph = nil
+                            preset.layout = layoutBefore
+                            preset.variables = variablesBefore
+                        elseif result == "changed" then
+                            local item = {
+                                preset = preset,
+                                variablesBefore = variablesBefore,
+                                layoutBefore = layoutBefore,
+                            }
+                            if sameValue(preset.variables, variablesBefore) then
+                                graphOnly[#graphOnly + 1] = item
+                            else
+                                withMarks[#withMarks + 1] = item
+                            end
                         end
                     end
                 end
@@ -383,7 +406,7 @@ end
 ---@param payload table
 ---@return boolean
 ---@return "size"|"failed"|nil reason
-local function putToken(key, payload)
+function putToken(key, payload)
     if PersistentDB == nil then return false, "failed" end
     bindDb()
     local token, reason = encodeToken(payload)
