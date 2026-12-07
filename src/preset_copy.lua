@@ -3,7 +3,7 @@
 
 local Store = require("src/store")
 local Presets = require("src/presets")
-local WatchdogLevel = require("src/watchdog_level")
+local WatchdogMigrations = require("src/watchdog_migrations")
 local ControlKinds = require("src/ui/control_kinds")
 local Text = require("src/text")
 local NumberField = require("src/ui/widgets/number_field")
@@ -209,9 +209,9 @@ function PresetCopy.InstantiateSnapshot(bucket, snapshot, registry, answers)
     end
     -- Presets.Load does not read pack snapshots. Walk before Deserialize,
     -- which fills a missing Sticky and drops a removed Dismiss On. The
-    -- second walk sees a current level and does not write.
+    -- second walk sees the current integer and does not write.
     if type(snapshot.graph) == "table" then
-        local result = WatchdogLevel.Walk(
+        local result = WatchdogMigrations.Walk(
             registry, snapshot.graph, snapshot.layout,
             { variables = snapshot.variables })
         if result == "refused" then

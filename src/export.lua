@@ -11,7 +11,7 @@ local Store = require("src/store")
 local Compress = require("src/compress")
 local Text = require("src/text")
 local Util = require("src/util")
-local WatchdogLevel = require("src/watchdog_level")
+local WatchdogMigrations = require("src/watchdog_migrations")
 local ChatPermission = require("src/nodes/chat_permission")
 
 local Export = {}
@@ -223,7 +223,7 @@ local function migrateEntries(version, entries, registry)
             if type(entry) == "table" then
                 if entry.kind == "alert" and type(entry.graph) == "table" then
                     -- A paste has no Variable list.
-                    WatchdogLevel.Walk(registry, entry.graph, entry.layout, nil)
+                    WatchdogMigrations.Walk(registry, entry.graph, entry.layout, nil)
                 end
                 if entry.children ~= nil then
                     walk(entry.children)

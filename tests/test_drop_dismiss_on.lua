@@ -294,12 +294,12 @@ function TestDropDismissOnLoad:setUp()
     }
     PersistentDB = fakeDb()
     self.registry = require("registry").new()
-    require("src/watchdog_level").Register(self.registry)
-    require("src/watchdog_level").Bind(self.registry)
+    require("src/watchdog_migrations").Register(self.registry)
+    require("src/watchdog_migrations").Bind(self.registry)
 end
 
 function TestDropDismissOnLoad:tearDown()
-    require("src/watchdog_level").Bind(nil)
+    require("src/watchdog_migrations").Bind(nil)
     LibNodeGraph = self.savedGraph
     PersistentDB = self.savedDb
 end
@@ -401,7 +401,7 @@ end
 -- Library presets are migrated there, so Instantiate does not migrate again.
 function TestDropDismissOnLoad:testSnapshotCopyRewritesDismissOnBeforePinDefaults()
     local registry = require("registry").new()
-    require("src/watchdog_level").Register(registry)
+    require("src/watchdog_migrations").Register(registry)
     local runtime = {
         effects = { Dismiss = function() end, PushStack = function() end },
         mouseActivityTick = 0,

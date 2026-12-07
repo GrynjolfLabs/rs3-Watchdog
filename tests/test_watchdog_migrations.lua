@@ -1,4 +1,4 @@
--- Saved graphs pick up Watchdog levels 1 and 2 through the load doors.
+-- Saved graphs pick up Watchdog migrations 1 and 2 through the load doors.
 -- A test plants bytes, calls the door, and checks the graph, the layout,
 -- whether the alert can be armed, and the bytes left on disk.
 
@@ -21,7 +21,7 @@ local PresetCopy = require("src/preset_copy")
 local ScopeEdits = require("src/scope_edits")
 local Compress = require("src/compress")
 local Registry = require("registry")
-local WatchdogLevel = require("src/watchdog_level")
+local WatchdogMigrations = require("src/watchdog_migrations")
 
 local function newFakePersistentDB()
     local db = { data = {} }
@@ -76,17 +76,17 @@ local function oldLayout()
     }
 end
 
-TestWatchdogLevel = {}
+TestWatchdogMigrations = {}
 
-function TestWatchdogLevel:setUp()
+function TestWatchdogMigrations:setUp()
     self.registry = Registry.new()
-    WatchdogLevel.Register(self.registry)
-    WatchdogLevel.Bind(self.registry)
+    WatchdogMigrations.Register(self.registry)
+    WatchdogMigrations.Bind(self.registry)
     PersistentDB = newFakePersistentDB()
 end
 
-function TestWatchdogLevel:tearDown()
-    WatchdogLevel.Bind(nil)
+function TestWatchdogMigrations:tearDown()
+    WatchdogMigrations.Bind(nil)
     PersistentDB = nil
 end
 
@@ -104,7 +104,7 @@ local function plantSplit(name, graph, layout)
     }))
 end
 
-function TestWatchdogLevel:testAMissingLevelOnScopeLoadRewritesSavesAndThenArms()
+function TestWatchdogMigrations:testAMissingLevelOnScopeLoadRewritesSavesAndThenArms()
     plantSplit("Gate", oldGraph(), oldLayout())
     local scopeBefore = PersistentDB:GetString("scope_global")
 
@@ -152,7 +152,7 @@ function TestWatchdogLevel:testAMissingLevelOnScopeLoadRewritesSavesAndThenArms(
     luaunit.assertEquals(restored[1].id, 4)
 end
 
-function TestWatchdogLevel:testASavedLevelOfTwoDoesNotChangeTheGraphOrTheLayout()
+function TestWatchdogMigrations:testASavedLevelOfTwoDoesNotChangeTheGraphOrTheLayout()
     local graph = oldGraph()
     graph.migrations = { Watchdog = 2 }
     local layout = oldLayout()
@@ -173,7 +173,7 @@ function TestWatchdogLevel:testASavedLevelOfTwoDoesNotChangeTheGraphOrTheLayout(
     luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
 end
 
-function TestWatchdogLevel:testASecondScopeLoadAddsNoPlayerInput()
+function TestWatchdogMigrations:testASecondScopeLoadAddsNoPlayerInput()
     plantSplit("Gate", oldGraph(), oldLayout())
     Store.LoadScope("global")
 
@@ -188,7 +188,7 @@ function TestWatchdogLevel:testASecondScopeLoadAddsNoPlayerInput()
     luaunit.assertEquals(loaded.entries[1].graph.nodes[2].type, "trigger.npc_spawn")
 end
 
-function TestWatchdogLevel:testASecondLoadLeavesAnAlreadySplitSpawn()
+function TestWatchdogMigrations:testASecondLoadLeavesAnAlreadySplitSpawn()
     local graph = {
         version = 1,
         migrations = { Watchdog = 2 },
@@ -214,7 +214,7 @@ function TestWatchdogLevel:testASecondLoadLeavesAnAlreadySplitSpawn()
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), before)
 end
 
-function TestWatchdogLevel:testAnOpenOrWiredKindStaysAnEntitySpawn()
+function TestWatchdogMigrations:testAnOpenOrWiredKindStaysAnEntitySpawn()
     local graph = {
         version = 1,
         nodes = {
@@ -242,7 +242,7 @@ function TestWatchdogLevel:testAnOpenOrWiredKindStaysAnEntitySpawn()
     luaunit.assertEquals(loaded.entries[1].graph.version, 1)
 end
 
-function TestWatchdogLevel:testScopeLoadWalksAnAlertInsideAGroup()
+function TestWatchdogMigrations:testScopeLoadWalksAnAlertInsideAGroup()
     PersistentDB:SetString("scope_global", token({
         version = 3,
         entries = {
@@ -276,7 +276,7 @@ function TestWatchdogLevel:testScopeLoadWalksAnAlertInsideAGroup()
     luaunit.assertEquals(untok(PersistentDB:GetString("scope_global")).version, 3)
 end
 
-function TestWatchdogLevel:testASnapshotBelowOneAndALevelAboveTwoLeavesTheBytes()
+function TestWatchdogMigrations:testASnapshotBelowOneAndALevelAboveTwoLeavesTheBytes()
     local graph = oldGraph()
     graph.migrations = { Watchdog = 3 }
     local before = token({
@@ -302,7 +302,7 @@ function TestWatchdogLevel:testASnapshotBelowOneAndALevelAboveTwoLeavesTheBytes(
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), before)
 end
 
-function TestWatchdogLevel:testAPresetPayloadBelowOneAndALevelAboveTwoLeavesTheBytes()
+function TestWatchdogMigrations:testAPresetPayloadBelowOneAndALevelAboveTwoLeavesTheBytes()
     local graph = oldGraph()
     graph.migrations = { Watchdog = 3 }
     local payload = token({
@@ -335,7 +335,7 @@ function TestWatchdogLevel:testAPresetPayloadBelowOneAndALevelAboveTwoLeavesTheB
     luaunit.assertEquals(PersistentDB:GetString("scope_presets"), index)
 end
 
-function TestWatchdogLevel:testASnapshotBelowOneIsSavedAsOneWhenTheGraphIsKept()
+function TestWatchdogMigrations:testASnapshotBelowOneIsSavedAsOneWhenTheGraphIsKept()
     local graph = {
         version = 1,
         migrations = { Watchdog = 2 },
@@ -374,7 +374,7 @@ function TestWatchdogLevel:testASnapshotBelowOneIsSavedAsOneWhenTheGraphIsKept()
     luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
 end
 
-function TestWatchdogLevel:testASnapshotBelowOneIsSavedAsOneWhenTheWalkRewrites()
+function TestWatchdogMigrations:testASnapshotBelowOneIsSavedAsOneWhenTheWalkRewrites()
     PersistentDB:SetString("scope_global", token({
         version = 3,
         entries = {
@@ -398,7 +398,7 @@ function TestWatchdogLevel:testASnapshotBelowOneIsSavedAsOneWhenTheWalkRewrites(
     luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
 end
 
-function TestWatchdogLevel:testAPresetPayloadBelowOneIsSavedAsOneWhenTheGraphIsKept()
+function TestWatchdogMigrations:testAPresetPayloadBelowOneIsSavedAsOneWhenTheGraphIsKept()
     local graph = {
         version = 1,
         migrations = { Watchdog = 2 },
@@ -444,7 +444,7 @@ function TestWatchdogLevel:testAPresetPayloadBelowOneIsSavedAsOneWhenTheGraphIsK
     luaunit.assertEquals(PersistentDB:GetString("scope_presets"), indexBefore)
 end
 
-function TestWatchdogLevel:testAWatchdogLevelAboveTwoStaysUnarmedAndNamed()
+function TestWatchdogMigrations:testAWatchdogMigrationsAboveTwoStaysUnarmedAndNamed()
     local graph = oldGraph()
     graph.migrations = { Watchdog = 3 }
     plantSplit("Future", graph, oldLayout())
@@ -459,7 +459,7 @@ function TestWatchdogLevel:testAWatchdogLevelAboveTwoStaysUnarmedAndNamed()
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), before)
 end
 
-function TestWatchdogLevel:testAFailedSaveOfAMigratedGraphDoesNotArm()
+function TestWatchdogMigrations:testAFailedSaveOfAMigratedGraphDoesNotArm()
     plantSplit("Gate", oldGraph(), oldLayout())
     local before = PersistentDB:GetString("scope_global_alert_4")
     local scopeBefore = PersistentDB:GetString("scope_global")
@@ -477,7 +477,7 @@ function TestWatchdogLevel:testAFailedSaveOfAMigratedGraphDoesNotArm()
     luaunit.assertEquals(PersistentDB:GetString("scope_global"), scopeBefore)
 end
 
-function TestWatchdogLevel:testAnExistingStdIntegerIsLeftOnTheGraph()
+function TestWatchdogMigrations:testAnExistingStdIntegerIsLeftOnTheGraph()
     local graph = {
         version = 7,
         migrations = { LibNodeGraphStd = 4 },
@@ -500,7 +500,7 @@ function TestWatchdogLevel:testAnExistingStdIntegerIsLeftOnTheGraph()
     luaunit.assertEquals(untok(PersistentDB:GetString("scope_global")).version, 3)
 end
 
-function TestWatchdogLevel:testARefusingStdFunctionLeavesTheAlertUnarmed()
+function TestWatchdogMigrations:testARefusingStdFunctionLeavesTheAlertUnarmed()
     local registry = Registry.new()
     registry:RegisterMigrate(function(data)
         local level = 0
@@ -511,8 +511,8 @@ function TestWatchdogLevel:testARefusingStdFunctionLeavesTheAlertUnarmed()
             return false
         end
     end)
-    WatchdogLevel.Register(registry)
-    WatchdogLevel.Bind(registry)
+    WatchdogMigrations.Register(registry)
+    WatchdogMigrations.Bind(registry)
     local graph = oldGraph()
     graph.migrations = { LibNodeGraphStd = 9 }
     plantSplit("Future", graph, oldLayout())
@@ -546,7 +546,7 @@ local function legacyBucket()
     }
 end
 
-function TestWatchdogLevel:testLegacyBucketCopySavesLevelTwoAndLeavesTheOldKey()
+function TestWatchdogMigrations:testLegacyBucketCopySavesLevelTwoAndLeavesTheOldKey()
     local text = LibNodeGraph.Json.Default.encode(legacyBucket())
     PersistentDB:SetString("global", text)
 
@@ -565,7 +565,7 @@ function TestWatchdogLevel:testLegacyBucketCopySavesLevelTwoAndLeavesTheOldKey()
     luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
 end
 
-function TestWatchdogLevel:testAFailedLegacyCopyDoesNotArm()
+function TestWatchdogMigrations:testAFailedLegacyCopyDoesNotArm()
     local text = LibNodeGraph.Json.Default.encode(legacyBucket())
     PersistentDB:SetString("global", text)
     function PersistentDB:SetString()
@@ -585,7 +585,7 @@ function TestWatchdogLevel:testAFailedLegacyCopyDoesNotArm()
     luaunit.assertEquals(PersistentDB:GetString("global"), text)
 end
 
-function TestWatchdogLevel:testARefusedLegacyCopySavesTheGraphAndDoesNotArm()
+function TestWatchdogMigrations:testARefusedLegacyCopySavesTheGraphAndDoesNotArm()
     local bucket = legacyBucket()
     bucket.entries[1].graph.migrations = { Watchdog = 3 }
     local text = LibNodeGraph.Json.Default.encode(bucket)
@@ -611,7 +611,7 @@ function TestWatchdogLevel:testARefusedLegacyCopySavesTheGraphAndDoesNotArm()
     luaunit.assertEquals(again.graph.nodes[1].controls.dismissOn, "mouse")
 end
 
-function TestWatchdogLevel:testARefusingStdMigrateOnALegacyCopySavesTheGraphAndDoesNotArm()
+function TestWatchdogMigrations:testARefusingStdMigrateOnALegacyCopySavesTheGraphAndDoesNotArm()
     self.registry:RegisterMigrate(function(data)
         local level = 0
         if type(data.migrations) == "table" and data.migrations.LibNodeGraphStd ~= nil then
@@ -662,7 +662,7 @@ local function spawnPresetGraph()
     }
 end
 
-function TestWatchdogLevel:testPresetLoadDropsARemovedMarkAndKeepsTheOther()
+function TestWatchdogMigrations:testPresetLoadDropsARemovedMarkAndKeepsTheOther()
     PersistentDB:SetString("scope_presets", token({
         version = 2,
         presets = {
@@ -701,7 +701,7 @@ function TestWatchdogLevel:testPresetLoadDropsARemovedMarkAndKeepsTheOther()
     })
 end
 
-function TestWatchdogLevel:testAPresetAlreadyAtTwoIsNotRewritten()
+function TestWatchdogMigrations:testAPresetAlreadyAtTwoIsNotRewritten()
     local graph = {
         version = 1,
         migrations = { Watchdog = 2 },
@@ -738,7 +738,7 @@ function TestWatchdogLevel:testAPresetAlreadyAtTwoIsNotRewritten()
     luaunit.assertEquals(PersistentDB:GetString("scope_presets_3"), payloadBefore)
 end
 
-function TestWatchdogLevel:testAFailedPresetSaveLeavesThePreviousBytes()
+function TestWatchdogMigrations:testAFailedPresetSaveLeavesThePreviousBytes()
     PersistentDB:SetString("scope_presets", token({
         version = 2,
         presets = {
@@ -774,7 +774,7 @@ function TestWatchdogLevel:testAFailedPresetSaveLeavesThePreviousBytes()
     luaunit.assertEquals(PersistentDB:GetString("scope_presets_3"), payloadBefore)
 end
 
-function TestWatchdogLevel:testAFailedPayloadWriteRestoresThePresetIndex()
+function TestWatchdogMigrations:testAFailedPayloadWriteRestoresThePresetIndex()
     PersistentDB:SetString("scope_presets", token({
         version = 2,
         presets = {
@@ -812,7 +812,7 @@ function TestWatchdogLevel:testAFailedPayloadWriteRestoresThePresetIndex()
     luaunit.assertEquals(PersistentDB:GetString("scope_presets_3"), payloadBefore)
 end
 
-function TestWatchdogLevel:testLegacyPresetsCopyDoesNotWriteTheOldKey()
+function TestWatchdogMigrations:testLegacyPresetsCopyDoesNotWriteTheOldKey()
     local text = LibNodeGraph.Json.Default.encode({
         version = 1,
         presets = {
@@ -857,7 +857,7 @@ function TestWatchdogLevel:testLegacyPresetsCopyDoesNotWriteTheOldKey()
     })
 end
 
-function TestWatchdogLevel:testARefusedLegacyPresetCopySavesTheGraphAndDoesNotOfferIt()
+function TestWatchdogMigrations:testARefusedLegacyPresetCopySavesTheGraphAndDoesNotOfferIt()
     local graph = oldGraph()
     graph.migrations = { Watchdog = 3 }
     local text = LibNodeGraph.Json.Default.encode({
@@ -896,7 +896,7 @@ function TestWatchdogLevel:testARefusedLegacyPresetCopySavesTheGraphAndDoesNotOf
     luaunit.assertEquals(again.graph.nodes[1].controls.dismissOn, "mouse")
 end
 
-function TestWatchdogLevel:testARefusingStdMigrateOnALegacyPresetSavesTheGraphAndDoesNotOfferIt()
+function TestWatchdogMigrations:testARefusingStdMigrateOnALegacyPresetSavesTheGraphAndDoesNotOfferIt()
     self.registry:RegisterMigrate(function(data)
         local level = 0
         if type(data.migrations) == "table" and data.migrations.LibNodeGraphStd ~= nil then
@@ -959,7 +959,7 @@ function TestWatchdogLevel:testARefusingStdMigrateOnALegacyPresetSavesTheGraphAn
     luaunit.assertNil(entry)
 end
 
-function TestWatchdogLevel:testPackAlertPresetDropsARemovedMarkAndStoresLevelTwo()
+function TestWatchdogMigrations:testPackAlertPresetDropsARemovedMarkAndStoresLevelTwo()
     self.registry:RegisterNodeType("trigger.npc_spawn", {
         category = "trigger",
         pins = {
@@ -992,7 +992,7 @@ function TestWatchdogLevel:testPackAlertPresetDropsARemovedMarkAndStoresLevelTwo
     luaunit.assertEquals(entry.graph.nodes[1].type, "trigger.npc_spawn")
 end
 
-function TestWatchdogLevel:testImportWalksThePasteAndLeavesTheScopeAlone()
+function TestWatchdogMigrations:testImportWalksThePasteAndLeavesTheScopeAlone()
     local doc = Store.Empty()
     doc.entries[1] = {
         id = 1,
@@ -1042,7 +1042,7 @@ function TestWatchdogLevel:testImportWalksThePasteAndLeavesTheScopeAlone()
     luaunit.assertEquals(pasted.graph.version, 1)
 end
 
-function TestWatchdogLevel:testAnOlderSchemaImports()
+function TestWatchdogMigrations:testAnOlderSchemaImports()
     local doc = Store.Empty()
     local text = LibNodeGraph.Json.Default.encode({
         schemaVersion = 0,
@@ -1072,7 +1072,7 @@ function TestWatchdogLevel:testAnOlderSchemaImports()
     luaunit.assertEquals(doc.entries[1].graph.version, 1)
 end
 
-function TestWatchdogLevel:testANewerSchemaIsRefusedBeforeTheWalk()
+function TestWatchdogMigrations:testANewerSchemaIsRefusedBeforeTheWalk()
     local doc = Store.Empty()
     doc.entries[1] = {
         id = 1,
@@ -1108,7 +1108,7 @@ end
 
 -- An earlier migrate function rewrites the table, then Watchdog refuses.
 -- Deserialize leaves that rewrite in place. The saved key must still be the paste.
-function TestWatchdogLevel:testImportOfARefusedGraphDoesNotSaveThePartialRewrite()
+function TestWatchdogMigrations:testImportOfARefusedGraphDoesNotSaveThePartialRewrite()
     local registry = Registry.new()
     registry:RegisterMigrate(function(data)
         data.nodes[1].controls.color = { r = 9, g = 9, b = 9, a = 9 }
@@ -1118,8 +1118,8 @@ function TestWatchdogLevel:testImportOfARefusedGraphDoesNotSaveThePartialRewrite
         data.migrations.Earlier = 1
         return true
     end)
-    WatchdogLevel.Register(registry)
-    WatchdogLevel.Bind(registry)
+    WatchdogMigrations.Register(registry)
+    WatchdogMigrations.Bind(registry)
     PersistentDB:SetString("scope_global", token({
         version = 3,
         entries = {},
@@ -1182,9 +1182,9 @@ function TestWatchdogLevel:testImportOfARefusedGraphDoesNotSaveThePartialRewrite
 end
 
 -- Watchdog rewrites, then a later function refuses. The saved key is the paste.
-function TestWatchdogLevel:testImportRefusedByALaterMigrateDoesNotSaveTheRewrite()
+function TestWatchdogMigrations:testImportRefusedByALaterMigrateDoesNotSaveTheRewrite()
     local registry = Registry.new()
-    WatchdogLevel.Register(registry)
+    WatchdogMigrations.Register(registry)
     registry:RegisterMigrate(function(data)
         local level = 0
         if type(data.migrations) == "table" and data.migrations.LibNodeGraphStd ~= nil then
@@ -1194,7 +1194,7 @@ function TestWatchdogLevel:testImportRefusedByALaterMigrateDoesNotSaveTheRewrite
             return false
         end
     end)
-    WatchdogLevel.Bind(registry)
+    WatchdogMigrations.Bind(registry)
     PersistentDB:SetString("scope_global", token({
         version = 3,
         entries = {},

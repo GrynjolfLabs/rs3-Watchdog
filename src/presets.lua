@@ -6,7 +6,7 @@
 local ControlKinds = require("src/ui/control_kinds")
 local Util = require("src/util")
 local Text = require("src/text")
-local WatchdogLevel = require("src/watchdog_level")
+local WatchdogMigrations = require("src/watchdog_migrations")
 local Compress = require("src/compress")
 local DocIntegers = require("src/doc_integers")
 
@@ -168,13 +168,13 @@ local function loadLegacy(dropRefused)
         if type(preset) == "table" and type(preset.name) == "string" then
             preset.name = strippedName(preset.name)
         end
-        -- Same raw document Instantiate reads. The walk records level 2 here,
+        -- Same raw document Instantiate reads. The walk records 2 here,
         -- so Deserialize does not run the steps again.
         if type(preset) == "table" and type(preset.graph) == "table" then
-            local registry = WatchdogLevel.Bound()
+            local registry = WatchdogMigrations.Bound()
             if registry ~= nil then
                 local variablesBefore = Util.Clone(preset.variables)
-                local result = WatchdogLevel.Walk(
+                local result = WatchdogMigrations.Walk(
                     registry, preset.graph, preset.layout,
                     { variables = preset.variables })
                 if result == "refused" then
@@ -232,7 +232,7 @@ local function loadIndex(text)
             -- is saved as current only when the walk keeps the graph.
             if payload ~= nil then
                 local payloadRelation = DocIntegers.classify(payload.version, PAYLOAD_VERSION)
-                local registry = WatchdogLevel.Bound()
+                local registry = WatchdogMigrations.Bound()
                 local stamp = payloadRelation == "below"
                 if (payloadRelation == "current" or payloadRelation == "below")
                     and type(payload.graph) == "table" then
@@ -241,7 +241,7 @@ local function loadIndex(text)
                     if registry ~= nil then
                         local variablesBefore = Util.Clone(preset.variables)
                         local layoutBefore = Util.Clone(preset.layout)
-                        local result = WatchdogLevel.Walk(
+                        local result = WatchdogMigrations.Walk(
                             registry, preset.graph, preset.layout,
                             { variables = preset.variables })
                         if result == "refused" then

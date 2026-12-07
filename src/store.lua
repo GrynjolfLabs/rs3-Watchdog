@@ -16,7 +16,7 @@
 
 local Util = require("src/util")
 local Text = require("src/text")
-local WatchdogLevel = require("src/watchdog_level")
+local WatchdogMigrations = require("src/watchdog_migrations")
 local Compress = require("src/compress")
 local DocIntegers = require("src/doc_integers")
 
@@ -605,13 +605,13 @@ local writeToken
 ---@param entries Watchdog.Entry[]|nil
 ---@param identity string|nil
 local function migrateSavedGraphs(entries, identity)
-    local registry = WatchdogLevel.Bound()
+    local registry = WatchdogMigrations.Bound()
     if registry == nil then return end
     local function migrateEntries(list)
         for _, entry in ipairs(list or {}) do
             if type(entry) == "table" then
                 if entry.kind == "alert" and type(entry.graph) == "table" then
-                    local result = WatchdogLevel.Walk(registry, entry.graph, entry.layout, nil)
+                    local result = WatchdogMigrations.Walk(registry, entry.graph, entry.layout, nil)
                     local pending = pendingSnapshotStamp[entry]
                     pendingSnapshotStamp[entry] = nil
                     if result == "refused" then
@@ -856,7 +856,7 @@ end
 ---@param identity string
 ---@param entries Watchdog.Entry[]|nil
 local function attachAlertGraphs(identity, entries)
-    local registry = WatchdogLevel.Bound()
+    local registry = WatchdogMigrations.Bound()
     for _, entry in ipairs(entries or {}) do
         if type(entry) == "table" and entry.kind == "alert" then
             -- A version-3 row that still carries a graph is ignored. The alert key wins.
@@ -1112,7 +1112,7 @@ function Store.LoadScope(identity)
             -- LoadKey already walked this document. Drop the graphs it left
             -- in memory. The startup copy did not save the split keys, so the
             -- next launch will not arm them. These graphs would fire if they stayed.
-            if WatchdogLevel.Bound() ~= nil then
+            if WatchdogMigrations.Bound() ~= nil then
                 local unread = {}
                 local function disarm(entries)
                     for _, entry in ipairs(entries or {}) do

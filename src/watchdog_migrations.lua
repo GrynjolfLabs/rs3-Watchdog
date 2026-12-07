@@ -6,7 +6,7 @@ local DropDismissOn = require("src/drop_dismiss_on")
 local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
 local Util = require("src/util")
 
-local WatchdogLevel = {}
+local WatchdogMigrations = {}
 
 local KEY = "Watchdog"
 local CURRENT = 2
@@ -14,11 +14,11 @@ local CURRENT = 2
 ---@type LibNodeGraph.Registry|nil
 local bound
 
--- A missing key is level 0, same as LibNodeGraph's contract for a plugin cursor.
+-- A missing key is 0, same as LibNodeGraph's contract for a plugin cursor.
 -- The comparison is the plugin's. LibNodeGraph does not read the integer.
 ---@param data LibNodeGraph.SerializedGraph
 ---@return number
-local function savedLevel(data)
+local function stored(data)
     if type(data.migrations) == "table" and data.migrations[KEY] ~= nil then
         return data.migrations[KEY]
     end
@@ -41,9 +41,9 @@ local function restore(dest, src)
     end
 end
 
--- Level 1 reads Dismiss On off the saved node. Level 2 reads a fixed Entity
--- Spawn kind. AddNode would otherwise fill Sticky false and drop a control
--- whose pin is gone. A level above current refuses before either step writes.
+-- 1 reads Dismiss On off the saved node. 2 reads a fixed Entity Spawn kind.
+-- AddNode would otherwise fill Sticky false and drop a control whose pin is
+-- gone. An integer above current refuses before either step writes.
 ---@param data LibNodeGraph.SerializedGraph
 ---@param layout Watchdog.LayoutArray|nil
 ---@param context table|nil
@@ -52,15 +52,15 @@ local function migrate(data, layout, context)
     if type(data) ~= "table" then
         return false
     end
-    local saved = savedLevel(data)
-    if saved > CURRENT then
+    local cursor = stored(data)
+    if cursor > CURRENT then
         return false
     end
-    if saved < CURRENT then
+    if cursor < CURRENT then
         if type(data.migrations) ~= "table" then
             data.migrations = {}
         end
-        for n = saved + 1, CURRENT do
+        for n = cursor + 1, CURRENT do
             if n == 1 then
                 DropDismissOn.Apply(data, layout)
             elseif n == 2 then
@@ -81,31 +81,31 @@ local function migrate(data, layout, context)
 end
 
 ---@param registry LibNodeGraph.Registry
-function WatchdogLevel.Register(registry)
+function WatchdogMigrations.Register(registry)
     registry:RegisterMigrate(migrate)
 end
 
 -- Scope load and preset load do not take a registry. They use this binding.
 -- main binds the same registry it registers node types on.
 ---@param registry LibNodeGraph.Registry|nil
-function WatchdogLevel.Bind(registry)
+function WatchdogMigrations.Bind(registry)
     bound = registry
 end
 
 ---@return LibNodeGraph.Registry|nil
-function WatchdogLevel.Bound()
+function WatchdogMigrations.Bound()
     return bound
 end
 
 -- "refused" puts graph and layout back. "changed" means a step wrote.
--- "same" means the saved level was already current. "skipped" means
+-- "same" means the saved integer was already current. "skipped" means
 -- there was no registry or no graph.
 ---@param registry LibNodeGraph.Registry|nil
 ---@param graph LibNodeGraph.SerializedGraph|nil
 ---@param layout Watchdog.LayoutArray|nil
 ---@param context Watchdog.WalkContext|nil
 ---@return "skipped"|"refused"|"changed"|"same"
-function WatchdogLevel.Walk(registry, graph, layout, context)
+function WatchdogMigrations.Walk(registry, graph, layout, context)
     if registry == nil or type(graph) ~= "table" then
         return "skipped"
     end
@@ -125,4 +125,4 @@ function WatchdogLevel.Walk(registry, graph, layout, context)
     return "changed"
 end
 
-return WatchdogLevel
+return WatchdogMigrations
