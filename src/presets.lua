@@ -228,20 +228,16 @@ local function loadIndex(text)
             local got, payloadText = readString(payloadKey(row.id))
             local payload = got and decodeToken(payloadText) or nil
             -- A payload this build does not understand stays on disk. The index
-            -- row stays so a later list edit does not drop it. loadIndex stamps
-            -- a lower integer before Walk rewrites the in-memory graph.
+            -- row stays so a later list edit does not drop it. A lower integer
+            -- is saved as current only when the walk keeps the graph.
             if payload ~= nil then
                 local payloadRelation = DocIntegers.classify(payload.version, PAYLOAD_VERSION)
-                if payloadRelation == "below" then
-                    payload.version = PAYLOAD_VERSION
-                    if putToken(payloadKey(row.id), payload) then
-                        payloadRelation = "current"
-                    end
-                end
-                if payloadRelation == "current" and type(payload.graph) == "table" then
+                local registry = WatchdogLevel.Bound()
+                local stamp = payloadRelation == "below"
+                if (payloadRelation == "current" or payloadRelation == "below")
+                    and type(payload.graph) == "table" then
                     preset.graph = payload.graph
                     preset.layout = payload.layout
-                    local registry = WatchdogLevel.Bound()
                     if registry ~= nil then
                         local variablesBefore = Util.Clone(preset.variables)
                         local layoutBefore = Util.Clone(preset.layout)
@@ -253,6 +249,7 @@ local function loadIndex(text)
                             preset.graph = nil
                             preset.layout = layoutBefore
                             preset.variables = variablesBefore
+                            stamp = false
                         elseif result == "changed" then
                             local item = {
                                 preset = preset,
@@ -264,7 +261,16 @@ local function loadIndex(text)
                             else
                                 withMarks[#withMarks + 1] = item
                             end
+                            -- putPayload writes the current integer with the new graph.
+                            stamp = false
                         end
+                    end
+                end
+                if stamp then
+                    payload.version = PAYLOAD_VERSION
+                    if not putToken(payloadKey(row.id), payload) and preset.graph ~= nil then
+                        preset.graph = nil
+                        preset.layout = {}
                     end
                 end
             end

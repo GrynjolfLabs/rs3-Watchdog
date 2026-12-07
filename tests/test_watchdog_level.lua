@@ -18,6 +18,7 @@ local Store = require("src/store")
 local Presets = require("src/presets")
 local Export = require("src/export")
 local PresetCopy = require("src/preset_copy")
+local ScopeEdits = require("src/scope_edits")
 local Compress = require("src/compress")
 local Registry = require("registry")
 local WatchdogLevel = require("src/watchdog_level")
@@ -273,6 +274,174 @@ function TestWatchdogLevel:testScopeLoadWalksAnAlertInsideAGroup()
     luaunit.assertEquals(alert.graph.nodes[1].type, "trigger.npc_spawn")
     luaunit.assertEquals(alert.graph.migrations.Watchdog, 2)
     luaunit.assertEquals(untok(PersistentDB:GetString("scope_global")).version, 3)
+end
+
+function TestWatchdogLevel:testASnapshotBelowOneAndALevelAboveTwoLeavesTheBytes()
+    local graph = oldGraph()
+    graph.migrations = { Watchdog = 3 }
+    local before = token({
+        version = 0,
+        note = "keep-alert",
+        graph = graph,
+        layout = oldLayout(),
+    })
+    PersistentDB:SetString("scope_global", token({
+        version = 3,
+        entries = {
+            { id = 4, kind = "alert", name = "Future", enabled = true },
+        },
+    }))
+    PersistentDB:SetString("scope_global_alert_4", before)
+
+    local loaded, unread = Store.LoadScope("global")
+
+    luaunit.assertEquals(loaded.entries[1].name, "Future")
+    luaunit.assertNil(loaded.entries[1].graph)
+    luaunit.assertEquals(unread, { "Future" })
+    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), before)
+end
+
+function TestWatchdogLevel:testAPresetPayloadBelowOneAndALevelAboveTwoLeavesTheBytes()
+    local graph = oldGraph()
+    graph.migrations = { Watchdog = 3 }
+    local payload = token({
+        version = 0,
+        note = "keep-payload",
+        graph = graph,
+        layout = oldLayout(),
+    })
+    local index = token({
+        version = 2,
+        presets = {
+            {
+                id = 3,
+                name = "Future",
+                variables = { { nodeId = 1, pinName = "color" } },
+            },
+        },
+    })
+    PersistentDB:SetString("scope_presets", index)
+    PersistentDB:SetString("scope_presets_3", payload)
+
+    local loaded = Presets.Load()
+
+    luaunit.assertEquals(loaded.presets[1].name, "Future")
+    luaunit.assertNil(loaded.presets[1].graph)
+    luaunit.assertEquals(loaded.presets[1].variables, {
+        { nodeId = 1, pinName = "color" },
+    })
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets_3"), payload)
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets"), index)
+end
+
+function TestWatchdogLevel:testASnapshotBelowOneIsSavedAsOneWhenTheGraphIsKept()
+    local graph = {
+        version = 1,
+        migrations = { Watchdog = 2 },
+        nodes = {
+            {
+                id = 1,
+                type = "action.screen_flash",
+                controls = { color = { r = 1, g = 2, b = 3, a = 4 } },
+            },
+        },
+        connections = {},
+    }
+    local layout = { { id = 1, x = 605, y = 328 } }
+    PersistentDB:SetString("scope_global", token({
+        version = 3,
+        entries = {
+            { id = 4, kind = "alert", name = "Current", enabled = true },
+        },
+    }))
+    PersistentDB:SetString("scope_global_alert_4", token({
+        version = 0,
+        note = "keep-alert",
+        graph = graph,
+        layout = layout,
+    }))
+
+    local loaded, unread = Store.LoadScope("global")
+
+    local saved = untok(PersistentDB:GetString("scope_global_alert_4"))
+    luaunit.assertEquals(saved.version, 1)
+    luaunit.assertEquals(saved.note, "keep-alert")
+    luaunit.assertEquals(saved.graph, graph)
+    luaunit.assertEquals(saved.layout, layout)
+    luaunit.assertEquals(unread, {})
+    luaunit.assertEquals(loaded.entries[1].graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
+end
+
+function TestWatchdogLevel:testASnapshotBelowOneIsSavedAsOneWhenTheWalkRewrites()
+    PersistentDB:SetString("scope_global", token({
+        version = 3,
+        entries = {
+            { id = 4, kind = "alert", name = "Gate", enabled = true },
+        },
+    }))
+    PersistentDB:SetString("scope_global_alert_4", token({
+        version = 0,
+        graph = oldGraph(),
+        layout = oldLayout(),
+    }))
+
+    local loaded = Store.LoadScope("global")
+
+    local saved = untok(PersistentDB:GetString("scope_global_alert_4"))
+    luaunit.assertEquals(saved.version, 1)
+    luaunit.assertEquals(saved.graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.npc_spawn")
+    luaunit.assertNil(saved.graph.nodes[1].controls.dismissOn)
+    luaunit.assertEquals(loaded.entries[1].graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
+end
+
+function TestWatchdogLevel:testAPresetPayloadBelowOneIsSavedAsOneWhenTheGraphIsKept()
+    local graph = {
+        version = 1,
+        migrations = { Watchdog = 2 },
+        nodes = {
+            {
+                id = 1,
+                type = "action.screen_flash",
+                controls = { color = { r = 1, g = 2, b = 3, a = 4 } },
+            },
+        },
+        connections = {},
+    }
+    local layout = { { id = 1, x = 4, y = 5 } }
+    local indexBefore = token({
+        version = 2,
+        presets = {
+            {
+                id = 3,
+                name = "Current",
+                variables = { { nodeId = 1, pinName = "color" } },
+            },
+        },
+    })
+    PersistentDB:SetString("scope_presets", indexBefore)
+    PersistentDB:SetString("scope_presets_3", token({
+        version = 0,
+        note = "keep-payload",
+        graph = graph,
+        layout = layout,
+    }))
+
+    local loaded = Presets.Load()
+
+    local saved = untok(PersistentDB:GetString("scope_presets_3"))
+    luaunit.assertEquals(saved.version, 1)
+    luaunit.assertEquals(saved.note, "keep-payload")
+    luaunit.assertEquals(saved.graph, graph)
+    luaunit.assertEquals(saved.layout, layout)
+    luaunit.assertEquals(loaded.presets[1].graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(loaded.presets[1].variables, {
+        { nodeId = 1, pinName = "color" },
+    })
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets"), indexBefore)
 end
 
 function TestWatchdogLevel:testAWatchdogLevelAboveTwoStaysUnarmedAndNamed()
@@ -935,4 +1104,143 @@ function TestWatchdogLevel:testANewerSchemaIsRefusedBeforeTheWalk()
     luaunit.assertEquals(doc.entries[1].graph.nodes[1].controls.dismissOn, "mouse")
     luaunit.assertEquals(doc.entries[1].graph.nodes[2].type, "trigger.entity_spawn")
     luaunit.assertNil(doc.entries[1].graph.migrations)
+end
+
+-- An earlier migrate function rewrites the table, then Watchdog refuses.
+-- Deserialize leaves that rewrite in place. The saved key must still be the paste.
+function TestWatchdogLevel:testImportOfARefusedGraphDoesNotSaveThePartialRewrite()
+    local registry = Registry.new()
+    registry:RegisterMigrate(function(data)
+        data.nodes[1].controls.color = { r = 9, g = 9, b = 9, a = 9 }
+        if type(data.migrations) ~= "table" then
+            data.migrations = {}
+        end
+        data.migrations.Earlier = 1
+        return true
+    end)
+    WatchdogLevel.Register(registry)
+    WatchdogLevel.Bind(registry)
+    PersistentDB:SetString("scope_global", token({
+        version = 3,
+        entries = {},
+    }))
+    local graph = oldGraph()
+    graph.migrations = { Watchdog = 3 }
+    local text = LibNodeGraph.Json.Default.encode({
+        schemaVersion = 1,
+        pluginVersion = "not-a-cursor",
+        entries = {
+            {
+                kind = "alert",
+                name = "Future",
+                enabled = true,
+                graph = graph,
+                layout = oldLayout(),
+            },
+        },
+    })
+    local runtime = { alerts = {} }
+    function runtime:AddAlert(id, name, live, enabled, bucketKey)
+        self.alerts[#self.alerts + 1] = {
+            id = id,
+            name = name,
+            graph = live,
+            enabled = enabled,
+            bucketKey = bucketKey,
+        }
+    end
+    local doc = Store.Empty()
+    local list = {}
+    local edits = ScopeEdits.new({
+        store = Store,
+        runtime = runtime,
+        registry = registry,
+        bucket = function()
+            return doc, "global", list
+        end,
+    })
+
+    local _, imported = edits:ImportJson("global", text)
+
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(doc.entries[1].name, "Future")
+    luaunit.assertEquals(doc.entries[1].graph.nodes[1].controls.color, { r = 1, g = 2, b = 3, a = 4 })
+    luaunit.assertEquals(doc.entries[1].graph.nodes[1].controls.dismissOn, "mouse")
+    luaunit.assertEquals(doc.entries[1].graph.nodes[2].type, "trigger.entity_spawn")
+    luaunit.assertEquals(doc.entries[1].graph.migrations.Watchdog, 3)
+    luaunit.assertNil(doc.entries[1].graph.migrations.Earlier)
+    luaunit.assertEquals(runtime.alerts, {})
+    luaunit.assertEquals(list, {})
+    local saved = untok(PersistentDB:GetString("scope_global_alert_1"))
+    luaunit.assertEquals(saved.version, 1)
+    luaunit.assertEquals(saved.graph.nodes[1].controls.color, { r = 1, g = 2, b = 3, a = 4 })
+    luaunit.assertEquals(saved.graph.nodes[1].controls.dismissOn, "mouse")
+    luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.entity_spawn")
+    luaunit.assertEquals(saved.graph.migrations.Watchdog, 3)
+    luaunit.assertNil(saved.graph.migrations.Earlier)
+    luaunit.assertEquals(#saved.graph.nodes, 2)
+end
+
+-- Watchdog rewrites, then a later function refuses. The saved key is the paste.
+function TestWatchdogLevel:testImportRefusedByALaterMigrateDoesNotSaveTheRewrite()
+    local registry = Registry.new()
+    WatchdogLevel.Register(registry)
+    registry:RegisterMigrate(function(data)
+        local level = 0
+        if type(data.migrations) == "table" and data.migrations.LibNodeGraphStd ~= nil then
+            level = data.migrations.LibNodeGraphStd
+        end
+        if level > 1 then
+            return false
+        end
+    end)
+    WatchdogLevel.Bind(registry)
+    PersistentDB:SetString("scope_global", token({
+        version = 3,
+        entries = {},
+    }))
+    local graph = oldGraph()
+    graph.migrations = { LibNodeGraphStd = 9 }
+    local text = LibNodeGraph.Json.Default.encode({
+        schemaVersion = 1,
+        pluginVersion = "not-a-cursor",
+        entries = {
+            {
+                kind = "alert",
+                name = "Future",
+                enabled = true,
+                graph = graph,
+                layout = oldLayout(),
+            },
+        },
+    })
+    local runtime = { alerts = {} }
+    function runtime:AddAlert()
+        self.alerts[#self.alerts + 1] = true
+    end
+    local doc = Store.Empty()
+    local edits = ScopeEdits.new({
+        store = Store,
+        runtime = runtime,
+        registry = registry,
+        bucket = function()
+            return doc, "global", {}
+        end,
+    })
+
+    local _, imported = edits:ImportJson("global", text)
+
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(doc.entries[1].graph.nodes[1].controls.dismissOn, "mouse")
+    luaunit.assertEquals(doc.entries[1].graph.nodes[2].type, "trigger.entity_spawn")
+    luaunit.assertEquals(doc.entries[1].graph.migrations.LibNodeGraphStd, 9)
+    luaunit.assertNil(doc.entries[1].graph.migrations.Watchdog)
+    luaunit.assertEquals(#doc.entries[1].graph.nodes, 2)
+    luaunit.assertEquals(runtime.alerts, {})
+    local saved = untok(PersistentDB:GetString("scope_global_alert_1"))
+    luaunit.assertEquals(saved.graph.nodes[1].controls.dismissOn, "mouse")
+    luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.entity_spawn")
+    luaunit.assertEquals(saved.graph.migrations.LibNodeGraphStd, 9)
+    luaunit.assertNil(saved.graph.migrations.Watchdog)
+    luaunit.assertEquals(#saved.graph.nodes, 2)
 end

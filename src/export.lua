@@ -10,6 +10,7 @@
 local Store = require("src/store")
 local Compress = require("src/compress")
 local Text = require("src/text")
+local Util = require("src/util")
 local WatchdogLevel = require("src/watchdog_level")
 local ChatPermission = require("src/nodes/chat_permission")
 
@@ -262,8 +263,12 @@ end
 ---@param counts integer[]  # counts[1] = total unknown nodes
 local function collectUnknown(entry, registry, types, counts)
     if entry.kind == "alert" and entry.graph ~= nil and LibNodeGraph ~= nil then
+        -- Migrate leaves an earlier function's edits in the table when a later
+        -- function returns false. Count unknown types on a copy. The entry
+        -- stays the graph Walk restored, which is the one Import saves.
+        local saved = Util.Clone(entry.graph)
         local ok, graph = pcall(function()
-            return LibNodeGraph.Deserialize(entry.graph, registry, { onUnknown = "placeholder" })
+            return LibNodeGraph.Deserialize(saved, registry, { onUnknown = "placeholder" })
         end)
         if ok and graph ~= nil then
             for _, node in pairs(graph.nodes or {}) do

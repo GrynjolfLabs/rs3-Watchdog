@@ -14,6 +14,7 @@
 
 local Export = require("src/export")
 local PresetCopy = require("src/preset_copy")
+local Util = require("src/util")
 
 ---@class Watchdog.EditorResult
 ---@field kind "open"|"close"|"rename"|"leave"
@@ -658,14 +659,35 @@ function ScopeEdits:ImportJson(scopeKey, text)
         return leave(), false, "Could not save the import."
     end
     if #newLeaves > 0 then
+        -- Deserialize runs Migrate again. A refusal keeps an earlier edit in
+        -- the table. The key was already written from the restored paste.
+        -- Put that table back when the alert was not armed.
+        local intact = {}
+        for _, leaf in ipairs(newLeaves) do
+            intact[leaf.id] = {
+                graph = Util.Clone(leaf.graph),
+                layout = Util.Clone(leaf.layout),
+            }
+        end
         local temp = self.store.Empty()
         temp.entries = newLeaves
         local restored = self.store.RestoreAll(temp, self.registry)
+        local armed = {}
         for _, alert in ipairs(restored) do
+            armed[alert.id] = true
             if list ~= nil then
                 list[#list + 1] = alert
             end
             self.runtime:AddAlert(alert.id, alert.name, alert.graph, alert.enabled ~= false, key, self.store.FindById(doc, alert.id))
+        end
+        for _, leaf in ipairs(newLeaves) do
+            if not armed[leaf.id] then
+                local snap = intact[leaf.id]
+                if snap ~= nil then
+                    leaf.graph = snap.graph
+                    leaf.layout = snap.layout
+                end
+            end
         end
     end
     return leave(), true, report

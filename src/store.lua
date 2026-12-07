@@ -596,6 +596,12 @@ end
 -- The previous bytes stay where they were.
 -- When identity is nil, the walk does not save. That path is the legacy bucket.
 -- This function does not write it back. The startup copy saves the new alert keys.
+--
+-- A snapshot integer below current is recorded in pendingSnapshotStamp.
+-- It is written as current only when the walk keeps the graph. A refusal
+-- leaves the previous bytes, including that integer.
+local pendingSnapshotStamp = setmetatable({}, { __mode = "k" })
+local writeToken
 ---@param entries Watchdog.Entry[]|nil
 ---@param identity string|nil
 local function migrateSavedGraphs(entries, identity)
@@ -606,6 +612,8 @@ local function migrateSavedGraphs(entries, identity)
             if type(entry) == "table" then
                 if entry.kind == "alert" and type(entry.graph) == "table" then
                     local result = WatchdogLevel.Walk(registry, entry.graph, entry.layout, nil)
+                    local pending = pendingSnapshotStamp[entry]
+                    pendingSnapshotStamp[entry] = nil
                     if result == "refused" then
                         if identity ~= nil then
                             entry.graph = nil
@@ -614,6 +622,12 @@ local function migrateSavedGraphs(entries, identity)
                     elseif result == "changed" and identity ~= nil then
                         local ok = Store.SaveAlert(identity, entry)
                         if not ok then
+                            entry.graph = nil
+                            entry.layout = nil
+                        end
+                    elseif pending ~= nil and identity ~= nil then
+                        pending.payload.version = DocIntegers.snapshot
+                        if not writeToken(pending.key, pending.payload) then
                             entry.graph = nil
                             entry.layout = nil
                         end
@@ -809,7 +823,7 @@ end
 ---@param storageKey string
 ---@param payload table
 ---@return boolean
-local function writeToken(storageKey, payload)
+function writeToken(storageKey, payload)
     if PersistentDB == nil then return false end
     local c = codec()
     if c == nil then
@@ -842,6 +856,7 @@ end
 ---@param identity string
 ---@param entries Watchdog.Entry[]|nil
 local function attachAlertGraphs(identity, entries)
+    local registry = WatchdogLevel.Bound()
     for _, entry in ipairs(entries or {}) do
         if type(entry) == "table" and entry.kind == "alert" then
             -- A version-3 row that still carries a graph is ignored. The alert key wins.
@@ -856,17 +871,24 @@ local function attachAlertGraphs(identity, entries)
             local payload = got and decodeToken(text) or nil
             if payload ~= nil then
                 local relation = DocIntegers.classify(payload.version, ALERT_DOC_VERSION)
-                -- Stamp the key before Walk rewrites the in-memory graph, so
-                -- the saved graph and layout stay the ones this key already had.
-                if relation == "below" and key ~= nil then
+                -- Nothing will refuse this key. A lower integer is current.
+                -- A graph still has to wait for the walk, which may refuse it.
+                if relation == "below" and key ~= nil
+                    and (registry == nil or type(payload.graph) ~= "table") then
                     payload.version = ALERT_DOC_VERSION
                     if writeToken(key, payload) then
                         relation = "current"
                     end
                 end
-                if relation == "current" and type(payload.graph) == "table" then
+                -- A bound walk stamps a lower integer only after it keeps the
+                -- graph. Attaching first lets that walk see the saved table.
+                if (relation == "current" or (relation == "below" and registry ~= nil))
+                    and type(payload.graph) == "table" then
                     entry.graph = payload.graph
                     entry.layout = payload.layout
+                    if relation == "below" and key ~= nil then
+                        pendingSnapshotStamp[entry] = { key = key, payload = payload }
+                    end
                 elseif key ~= nil then
                     blockKey(key)
                 end
@@ -1087,9 +1109,9 @@ function Store.LoadScope(identity)
     if type(text) ~= "string" or text == "" then
         if legacyIdentity(identity) then
             local doc = Store.LoadKey(identity)
-            -- Do not walk this copy. The next launch will not arm these graphs,
-            -- because the startup copy did not save the split keys. Those graphs
-            -- would fire.
+            -- LoadKey already walked this document. Drop the graphs it left
+            -- in memory. The startup copy did not save the split keys, so the
+            -- next launch will not arm them. These graphs would fire if they stayed.
             if WatchdogLevel.Bound() ~= nil then
                 local unread = {}
                 local function disarm(entries)
