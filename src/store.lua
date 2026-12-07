@@ -19,6 +19,7 @@ local Text = require("src/text")
 local DropDismissOn = require("src/drop_dismiss_on")
 local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
 local Compress = require("src/compress")
+local DocIntegers = require("src/doc_integers")
 
 local Store = {}
 
@@ -687,8 +688,8 @@ end
 -- Document versions sit inside the JSON, after WD1 is removed. The scope tree is
 -- version 3. An alert key is version 1 and the graph keeps the version Serialize wrote.
 
-local SCOPE_DOC_VERSION = 3
-local ALERT_DOC_VERSION = 1
+local SCOPE_DOC_VERSION = DocIntegers.scope
+local ALERT_DOC_VERSION = DocIntegers.snapshot
 
 -- PersistentDB leaves the previous bytes when the value is longer than this.
 -- The cap is the stored WD1 token, not the JSON. Refuse before SetString so
@@ -824,12 +825,25 @@ local function attachAlertGraphs(identity, entries)
                 got = pcall(function() text = PersistentDB:GetString(key) end)
             end
             local payload = got and decodeToken(text) or nil
-            if payload ~= nil and payload.version == ALERT_DOC_VERSION and type(payload.graph) == "table" then
-                entry.graph = payload.graph
-                entry.layout = payload.layout
+            if payload ~= nil then
+                local integer = DocIntegers.classify(payload.version, ALERT_DOC_VERSION)
+                -- Stamp before the in-memory graph is rewritten, so the saved
+                -- graph and layout stay the ones this key already had.
+                if integer == "below" and key ~= nil then
+                    payload.version = ALERT_DOC_VERSION
+                    if writeToken(key, payload) then
+                        integer = "current"
+                    end
+                end
+                if integer == "current" and type(payload.graph) == "table" then
+                    entry.graph = payload.graph
+                    entry.layout = payload.layout
+                elseif key ~= nil then
+                    blockKey(key)
+                end
             elseif key ~= nil and (not got or (type(text) == "string" and text ~= "")) then
-                -- Missing is not frozen: a later save may create the key.
-                -- Bytes that are present but not a version-1 alert stay.
+                -- An absent key is not frozen: a later save may create it.
+                -- Bytes that are present but not a current snapshot stay.
                 blockKey(key)
             end
         elseif type(entry) == "table" and entry.children ~= nil then
@@ -1048,9 +1062,20 @@ function Store.LoadScope(identity)
         return Store.Empty()
     end
     local payload = decodeToken(text)
-    if payload == nil or payload.version ~= SCOPE_DOC_VERSION or type(payload.entries) ~= "table" then
+    if payload == nil or type(payload.entries) ~= "table" then
         blockKey(key)
         return Store.Empty(), nil, "unreadable"
+    end
+    local integer = DocIntegers.classify(payload.version, SCOPE_DOC_VERSION)
+    if integer == "above" or integer == "missing" then
+        blockKey(key)
+        return Store.Empty(), nil, "unreadable"
+    end
+    -- Stamp before attach clears graphs on the same tables. The write is the
+    -- integer only. Entries are already the ones that were on disk.
+    if integer == "below" then
+        payload.version = SCOPE_DOC_VERSION
+        writeToken(key, payload)
     end
     attachAlertGraphs(identity, payload.entries)
     stripEntryNames(payload.entries)
