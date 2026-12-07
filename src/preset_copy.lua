@@ -207,10 +207,9 @@ function PresetCopy.InstantiateSnapshot(bucket, snapshot, registry, answers)
     if type(snapshot) ~= "table" then
         return nil, nil, nil, "Could not copy the preset graph."
     end
-    -- Presets.Load does not read pack snapshots. Walk the snapshot before
-    -- Deserialize. Deserialize fills a missing Sticky with false and drops a
-    -- removed Dismiss On. Deserialize walks again. The level is already
-    -- current, so those steps do not write.
+    -- Presets.Load does not read pack snapshots. Walk before Deserialize,
+    -- which fills a missing Sticky and drops a removed Dismiss On. The
+    -- second walk sees a current level and does not write.
     if type(snapshot.graph) == "table" then
         local result = WatchdogLevel.Walk(
             registry, snapshot.graph, snapshot.layout,

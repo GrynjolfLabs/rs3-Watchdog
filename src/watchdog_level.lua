@@ -1,6 +1,6 @@
--- Watchdog's cursor on a saved graph. Registered beside the node types.
--- LibNodeGraph runs every registered function, including Std's when Std has
--- one. This file never names Std and never writes a LibNodeGraphStd key.
+-- Watchdog's cursor on a saved graph. Registered beside the node types,
+-- so LibNodeGraph runs it with every other migrate function.
+-- The only key this file writes is migrations.Watchdog.
 
 local DropDismissOn = require("src/drop_dismiss_on")
 local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
@@ -28,9 +28,8 @@ end
 ---@class Watchdog.WalkContext
 ---@field variables Watchdog.PresetVariable[]|nil
 
--- Put the snapshot back. A refusal must not leave a half-applied rewrite in
--- the table the caller still holds. restore does not write PersistentDB.
--- The caller decides not to save.
+-- A refusal must not leave a half-applied rewrite in the caller's table.
+-- This does not write PersistentDB. The caller decides whether to save.
 ---@param dest table
 ---@param src table
 local function restore(dest, src)
@@ -65,8 +64,8 @@ local function migrate(data, layout, context)
             if n == 1 then
                 DropDismissOn.Apply(data, layout)
             elseif n == 2 then
-                -- An Alert key and a pasted Entry pass no context. This step
-                -- does not build a Variable list for them.
+                -- An Alert key and a pasted Entry pass no context, so this
+                -- step has no Variable list to edit.
                 ---@type Watchdog.PresetVariable[]|nil
                 local variables
                 if type(context) == "table" then
@@ -98,9 +97,9 @@ function WatchdogLevel.Bound()
     return bound
 end
 
---- Runs the shared walk on one saved graph.
---- "refused" restores `graph` and `layout` to the values passed in.
---- "changed" means a step wrote. "same" means the saved level was already current.
+-- "refused" puts graph and layout back. "changed" means a step wrote.
+-- "same" means the saved level was already current. "skipped" means
+-- there was no registry or no graph.
 ---@param registry LibNodeGraph.Registry|nil
 ---@param graph LibNodeGraph.SerializedGraph|nil
 ---@param layout Watchdog.LayoutArray|nil

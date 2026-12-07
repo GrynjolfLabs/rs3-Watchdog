@@ -241,7 +241,6 @@ local function loadIndex(text)
                     if registry ~= nil then
                         local variablesBefore = Util.Clone(preset.variables)
                         local layoutBefore = Util.Clone(preset.layout)
-                        -- variables live on the index row; the graph lives in the payload.
                         local result = WatchdogLevel.Walk(
                             registry, preset.graph, preset.layout,
                             { variables = preset.variables })

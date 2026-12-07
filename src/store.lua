@@ -871,8 +871,8 @@ local function attachAlertGraphs(identity, entries)
             local payload = got and decodeToken(text) or nil
             if payload ~= nil then
                 local relation = DocIntegers.classify(payload.version, ALERT_DOC_VERSION)
-                -- Nothing will refuse this key. A lower integer is current.
-                -- A graph still has to wait for the walk, which may refuse it.
+                -- No graph, or no walk bound: a lower integer can be saved now.
+                -- A graph waits for the walk, which may refuse it.
                 if relation == "below" and key ~= nil
                     and (registry == nil or type(payload.graph) ~= "table") then
                     payload.version = ALERT_DOC_VERSION

@@ -222,8 +222,7 @@ local function migrateEntries(version, entries, registry)
         for _, entry in ipairs(list or {}) do
             if type(entry) == "table" then
                 if entry.kind == "alert" and type(entry.graph) == "table" then
-                    -- No Variable list on a paste. A refusal puts the saved
-                    -- graph back. Import appends that entry unchanged.
+                    -- A paste has no Variable list.
                     WatchdogLevel.Walk(registry, entry.graph, entry.layout, nil)
                 end
                 if entry.children ~= nil then
@@ -263,9 +262,8 @@ end
 ---@param counts integer[]  # counts[1] = total unknown nodes
 local function collectUnknown(entry, registry, types, counts)
     if entry.kind == "alert" and entry.graph ~= nil and LibNodeGraph ~= nil then
-        -- Migrate leaves an earlier function's edits in the table when a later
-        -- function returns false. Count unknown types on a copy. The entry
-        -- stays the graph Walk restored, which is the one Import saves.
+        -- Deserialize runs Migrate and keeps an earlier function's edits when
+        -- a later one returns false. Count unknown types on a copy.
         local saved = Util.Clone(entry.graph)
         local ok, graph = pcall(function()
             return LibNodeGraph.Deserialize(saved, registry, { onUnknown = "placeholder" })
