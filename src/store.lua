@@ -493,20 +493,19 @@ end
 
 --- Restore --------------------------------------------------------------------------------
 
--- Every alert leaf. Unknown node types load as placeholders; pcall skips a corrupt graph.
+-- Every alert leaf. Unknown node types load as placeholders. A throw puts
+-- the saved graph and layout back and skips that alert.
 ---@param doc Watchdog.Bucket
 ---@param registry LibNodeGraph.Registry
 ---@return Watchdog.RestoredAlert[]  # one live alert per restorable leaf, in tree order
 function Store.RestoreAll(doc, registry)
     local restored = {}
     for _, entry in ipairs(Store.Leaves(doc)) do
-        local ok, graph = pcall(function()
-            return WatchdogMigrations.Deserialize(entry.graph, registry, {
-                onUnknown = "placeholder",
-                layout = entry.layout,
-            })
-        end)
-        if ok and graph ~= nil then
+        local graph, _, err = WatchdogMigrations.TryDeserialize(entry.graph, registry, {
+            onUnknown = "placeholder",
+            layout = entry.layout,
+        })
+        if graph ~= nil then
             Text.StripGraphText(graph)
             restored[#restored + 1] = {
                 id = entry.id,
@@ -516,7 +515,7 @@ function Store.RestoreAll(doc, registry)
                 enabled = normalizeEnabled(entry.enabled),
             }
         elseif log ~= nil then
-            log("Watchdog: skipping unrestorable alert '" .. tostring(entry.name) .. "' - " .. tostring(graph))
+            log("Watchdog: skipping unrestorable alert '" .. tostring(entry.name) .. "' - " .. tostring(err))
         end
     end
     return restored

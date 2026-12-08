@@ -22,6 +22,7 @@ local ScopeEdits = require("src/scope_edits")
 local Compress = require("src/compress")
 local Registry = require("registry")
 local WatchdogMigrations = require("src/watchdog_migrations")
+local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
 
 local function newFakePersistentDB()
     local db = { data = {} }
@@ -337,6 +338,58 @@ function TestWatchdogMigrations:testAThrowingGraphDoesNotStopTheRestOfTheScope()
     luaunit.assertEquals(loaded.entries[3].graph.migrations.Watchdog, 2)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_2"), broken)
     luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 2)
+end
+
+function TestWatchdogMigrations:testAThrowWhileArmingPutsTheSavedGraphBack()
+    local inner = RewriteEntitySpawn.Apply
+    RewriteEntitySpawn.Apply = function()
+        error("spawn rewrite failed")
+    end
+    local graph = oldGraph()
+    local layout = oldLayout()
+    local doc = {
+        entries = {
+            { id = 4, kind = "alert", name = "Gate", enabled = true, graph = graph, layout = layout },
+            {
+                id = 5,
+                kind = "alert",
+                name = "Kept",
+                enabled = true,
+                graph = {
+                    version = 1,
+                    migrations = { Watchdog = 2 },
+                    nodes = {
+                        {
+                            id = 1,
+                            type = "action.screen_flash",
+                            controls = { color = { r = 1, g = 2, b = 3, a = 4 } },
+                        },
+                    },
+                    connections = {},
+                },
+                layout = {},
+            },
+        },
+    }
+
+    local restored = Store.RestoreAll(doc, self.registry)
+    RewriteEntitySpawn.Apply = inner
+
+    luaunit.assertEquals(#restored, 1)
+    luaunit.assertEquals(restored[1].id, 5)
+    luaunit.assertEquals(graph, oldGraph())
+    luaunit.assertEquals(layout, oldLayout())
+    luaunit.assertTrue(Store.SaveAlert("global", doc.entries[1]))
+    local saved = untok(PersistentDB:GetString("scope_global_alert_4"))
+    luaunit.assertEquals(saved.graph, oldGraph())
+    luaunit.assertEquals(saved.layout, oldLayout())
+
+    local again = Store.RestoreAll(doc, self.registry)
+    luaunit.assertEquals(#again, 2)
+    luaunit.assertEquals(graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(#graph.nodes, 3)
+    luaunit.assertNil(graph.nodes[1].controls.dismissOn)
+    luaunit.assertEquals(#layout, 3)
 end
 
 function TestWatchdogMigrations:testAPresetPayloadBelowOneAndALevelAboveTwoLeavesTheBytes()
