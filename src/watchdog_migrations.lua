@@ -25,30 +25,17 @@ local function stored(data)
     return 0
 end
 
----@class Watchdog.WalkContext
+---@class Watchdog.MigrateContext
 ---@field variables Watchdog.PresetVariable[]|nil
-
--- A refusal must not leave a half-applied rewrite in the caller's table.
--- This does not write PersistentDB. The caller decides whether to save.
----@param dest table
----@param src table
-local function restore(dest, src)
-    for k in pairs(dest) do
-        dest[k] = nil
-    end
-    for k, v in pairs(src) do
-        dest[k] = v
-    end
-end
+---@field layout Watchdog.LayoutArray|nil
 
 -- 1 reads Dismiss On off the saved node. 2 reads a fixed Entity Spawn kind.
 -- AddNode would otherwise fill Sticky false and drop a control whose pin is
 -- gone. An integer above current refuses before either step writes.
 ---@param data LibNodeGraph.SerializedGraph
----@param layout Watchdog.LayoutArray|nil
 ---@param context table|nil
 ---@return boolean|nil
-local function migrate(data, layout, context)
+local function migrate(data, context)
     if type(data) ~= "table" then
         return false
     end
@@ -60,18 +47,19 @@ local function migrate(data, layout, context)
         if type(data.migrations) ~= "table" then
             data.migrations = {}
         end
+        ---@type Watchdog.LayoutArray|nil
+        local layout
+        ---@type Watchdog.PresetVariable[]|nil
+        local variables
+        if type(context) == "table" then
+            ---@cast context Watchdog.MigrateContext
+            layout = context.layout
+            variables = context.variables
+        end
         for n = cursor + 1, CURRENT do
             if n == 1 then
                 DropDismissOn.Apply(data, layout)
             elseif n == 2 then
-                -- An Alert key and a pasted Entry pass no context, so this
-                -- step has no Variable list to edit.
-                ---@type Watchdog.PresetVariable[]|nil
-                local variables
-                if type(context) == "table" then
-                    ---@cast context Watchdog.WalkContext
-                    variables = context.variables
-                end
                 RewriteEntitySpawn.Apply(data, variables)
             end
         end
@@ -97,32 +85,49 @@ function WatchdogMigrations.Bound()
     return bound
 end
 
--- "refused" puts graph and layout back. "changed" means a step wrote.
--- "same" means the saved integer was already current. "skipped" means
--- there was no registry or no graph.
----@param registry LibNodeGraph.Registry|nil
----@param graph LibNodeGraph.SerializedGraph|nil
----@param layout Watchdog.LayoutArray|nil
----@param context Watchdog.WalkContext|nil
----@return "skipped"|"refused"|"changed"|"same"
-function WatchdogMigrations.Walk(registry, graph, layout, context)
-    if registry == nil or type(graph) ~= "table" then
-        return "skipped"
+-- The caller's array identity stays.
+---@param live table
+---@param snapshot table
+local function restore(live, snapshot)
+    for key in pairs(live) do
+        live[key] = nil
     end
-    local beforeGraph = Util.Clone(graph)
-    local beforeLayout = Util.Clone(layout)
-    local accepted = registry:Migrate(graph, layout, context)
-    if accepted == false then
-        restore(graph, beforeGraph)
-        if type(layout) == "table" and type(beforeLayout) == "table" then
-            restore(layout, beforeLayout)
+    for key, value in pairs(snapshot) do
+        live[key] = value
+    end
+end
+
+-- Dismiss On writes into the position array. A nil graph puts that array back.
+---@param data LibNodeGraph.SerializedGraph
+---@param registry LibNodeGraph.Registry
+---@param opts { onUnknown: LibNodeGraph.OnUnknown|nil, layout: Watchdog.LayoutArray|nil, context: table|nil }|nil
+---@return LibNodeGraph.Graph|nil graph
+---@return boolean changed
+function WatchdogMigrations.Deserialize(data, registry, opts)
+    opts = opts or {}
+    local layout = opts.layout
+    local snapshot = nil
+    if type(layout) == "table" then
+        snapshot = Util.Clone(layout)
+    end
+    local context = opts.context
+    if layout ~= nil then
+        context = {}
+        if type(opts.context) == "table" then
+            for key, value in pairs(opts.context) do
+                context[key] = value
+            end
         end
-        return "refused"
+        context.layout = layout
     end
-    if Util.Same(graph, beforeGraph) and Util.Same(layout, beforeLayout) then
-        return "same"
+    local graph, changed = LibNodeGraph.Deserialize(data, registry, {
+        onUnknown = opts.onUnknown,
+        context = context,
+    })
+    if graph == nil and snapshot ~= nil then
+        restore(layout, snapshot)
     end
-    return "changed"
+    return graph, changed
 end
 
 return WatchdogMigrations

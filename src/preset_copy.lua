@@ -3,11 +3,11 @@
 
 local Store = require("src/store")
 local Presets = require("src/presets")
-local WatchdogMigrations = require("src/watchdog_migrations")
 local ControlKinds = require("src/ui/control_kinds")
 local Text = require("src/text")
 local NumberField = require("src/ui/widgets/number_field")
 local SoundEffectValue = require("src/sound_effect_value")
+local WatchdogMigrations = require("src/watchdog_migrations")
 
 local PresetCopy = {}
 
@@ -137,7 +137,11 @@ local function copyGraph(bucket, name, graphData, layoutData, variables, registr
         return nil, nil, nil, "Could not copy the preset graph."
     end
     local ok, graph = pcall(function()
-        return LibNodeGraph.Deserialize(graphData, registry, { onUnknown = "placeholder" })
+        return WatchdogMigrations.Deserialize(graphData, registry, {
+            onUnknown = "placeholder",
+            layout = layoutData,
+            context = { variables = variables },
+        })
     end)
     if not ok or graph == nil then
         report("could not instantiate preset " .. tostring(reportLabel) .. " - " .. tostring(graph))
@@ -207,17 +211,7 @@ function PresetCopy.InstantiateSnapshot(bucket, snapshot, registry, answers)
     if type(snapshot) ~= "table" then
         return nil, nil, nil, "Could not copy the preset graph."
     end
-    -- Presets.Load does not read pack snapshots. Walk before Deserialize,
-    -- which fills a missing Sticky and drops a removed Dismiss On. The
-    -- second walk sees the current integer and does not write.
-    if type(snapshot.graph) == "table" then
-        local result = WatchdogMigrations.Walk(
-            registry, snapshot.graph, snapshot.layout,
-            { variables = snapshot.variables })
-        if result == "refused" then
-            return nil, nil, nil, "Could not copy the preset graph."
-        end
-    end
+    -- Presets.Load does not read pack snapshots.
     return copyGraph(
         bucket, snapshot.name, snapshot.graph, snapshot.layout, snapshot.variables,
         registry, answers, snapshot.name)

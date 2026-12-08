@@ -501,7 +501,10 @@ function Store.RestoreAll(doc, registry)
     local restored = {}
     for _, entry in ipairs(Store.Leaves(doc)) do
         local ok, graph = pcall(function()
-            return LibNodeGraph.Deserialize(entry.graph, registry, { onUnknown = "placeholder" })
+            return WatchdogMigrations.Deserialize(entry.graph, registry, {
+                onUnknown = "placeholder",
+                layout = entry.layout,
+            })
         end)
         if ok and graph ~= nil then
             Text.StripGraphText(graph)
@@ -588,17 +591,15 @@ local function moveInfoboxAnchor(doc)
     return true
 end
 
--- Dismiss On and a fixed Entity Spawn kind are read here, on the saved
--- document, before RestoreAll deserializes. The registered walk is the only
--- rewrite. migrateSavedGraphs writes a changed graph back before the caller
--- arms it. When identity is set, migrateSavedGraphs drops the in-memory
--- graph after a refusal or a failed write, so that alert does not fire.
--- The previous bytes stay where they were.
--- When identity is nil, the walk does not save. That path is the legacy bucket.
--- This function does not write it back. The startup copy saves the new alert keys.
+-- Dismiss On and a fixed Entity Spawn kind run inside Deserialize, on the
+-- saved document, before RestoreAll arms. A data load writes the alert key
+-- only when that table changed. When identity is set, a nil graph is dropped
+-- from memory so that alert does not fire. The previous bytes stay.
+-- When identity is nil, this does not save. That path is the legacy bucket.
+-- The startup copy saves the new alert keys.
 --
 -- A snapshot integer below current is recorded in pendingSnapshotStamp.
--- It is written as current only when the walk keeps the graph. A refusal
+-- It is written as current only when Deserialize keeps the graph. A refusal
 -- leaves the previous bytes, including that integer.
 local pendingSnapshotStamp = setmetatable({}, { __mode = "k" })
 local writeToken
@@ -611,15 +612,22 @@ local function migrateSavedGraphs(entries, identity)
         for _, entry in ipairs(list or {}) do
             if type(entry) == "table" then
                 if entry.kind == "alert" and type(entry.graph) == "table" then
-                    local result = WatchdogMigrations.Walk(registry, entry.graph, entry.layout, nil)
                     local pending = pendingSnapshotStamp[entry]
                     pendingSnapshotStamp[entry] = nil
-                    if result == "refused" then
+                    local ran = LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil
+                    local graph, changed
+                    if ran then
+                        graph, changed = WatchdogMigrations.Deserialize(entry.graph, registry, {
+                            onUnknown = "placeholder",
+                            layout = entry.layout,
+                        })
+                    end
+                    if ran and graph == nil then
                         if identity ~= nil then
                             entry.graph = nil
                             entry.layout = nil
                         end
-                    elseif result == "changed" and identity ~= nil then
+                    elseif ran and changed and identity ~= nil then
                         local ok = Store.SaveAlert(identity, entry)
                         if not ok then
                             entry.graph = nil
@@ -871,8 +879,8 @@ local function attachAlertGraphs(identity, entries)
             local payload = got and decodeToken(text) or nil
             if payload ~= nil then
                 local relation = DocIntegers.classify(payload.version, ALERT_DOC_VERSION)
-                -- No graph, or no walk bound: a lower integer can be saved now.
-                -- A graph waits for the walk, which may refuse it.
+                -- No graph, or no registry bound: a lower integer can be saved now.
+                -- A graph waits for Deserialize, which may refuse it.
                 if relation == "below" and key ~= nil
                     and (registry == nil or type(payload.graph) ~= "table") then
                     payload.version = ALERT_DOC_VERSION
@@ -880,8 +888,8 @@ local function attachAlertGraphs(identity, entries)
                         relation = "current"
                     end
                 end
-                -- A bound walk stamps a lower integer only after it keeps the
-                -- graph. Attaching first lets that walk see the saved table.
+                -- Deserialize stamps a lower integer only after it keeps the
+                -- graph. Attaching first lets that call see the saved table.
                 if (relation == "current" or (relation == "below" and registry ~= nil))
                     and type(payload.graph) == "table" then
                     entry.graph = payload.graph
@@ -1109,8 +1117,8 @@ function Store.LoadScope(identity)
     if type(text) ~= "string" or text == "" then
         if legacyIdentity(identity) then
             local doc = Store.LoadKey(identity)
-            -- LoadKey already walked this document. Drop the graphs it left
-            -- in memory. The startup copy did not save the split keys, so the
+            -- LoadKey already ran Deserialize. Drop the graphs it left in
+            -- memory. The startup copy did not save the split keys, so the
             -- next launch will not arm them. These graphs would fire if they stayed.
             if WatchdogMigrations.Bound() ~= nil then
                 local unread = {}

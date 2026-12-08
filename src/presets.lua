@@ -168,16 +168,18 @@ local function loadLegacy(dropRefused)
         if type(preset) == "table" and type(preset.name) == "string" then
             preset.name = strippedName(preset.name)
         end
-        -- Same raw document Instantiate reads. The walk records 2 here,
-        -- so Deserialize does not run the steps again.
+        -- Same raw document Instantiate reads. Deserialize records 2 here
+        -- when it accepts the table, so a later copy does not run the steps again.
         if type(preset) == "table" and type(preset.graph) == "table" then
             local registry = WatchdogMigrations.Bound()
-            if registry ~= nil then
+            if registry ~= nil and LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil then
                 local variablesBefore = Util.Clone(preset.variables)
-                local result = WatchdogMigrations.Walk(
-                    registry, preset.graph, preset.layout,
-                    { variables = preset.variables })
-                if result == "refused" then
+                local live = WatchdogMigrations.Deserialize(preset.graph, registry, {
+                    onUnknown = "placeholder",
+                    layout = preset.layout,
+                    context = { variables = preset.variables },
+                })
+                if live == nil then
                     preset.variables = variablesBefore
                     if dropRefused ~= false then
                         preset.graph = nil
@@ -191,7 +193,7 @@ local function loadLegacy(dropRefused)
 end
 
 -- The index stamp runs before the row loop. putPayload writes a changed
--- graph after the walk.
+-- graph after Deserialize. A refusal does not stamp a lower snapshot.
 local putPayload, putIndex, putToken
 
 ---@param text string
@@ -229,7 +231,7 @@ local function loadIndex(text)
             local payload = got and decodeToken(payloadText) or nil
             -- A payload this build does not understand stays on disk. The index
             -- row stays so a later list edit does not drop it. A lower integer
-            -- is saved as current only when the walk keeps the graph.
+            -- is saved as current only when Deserialize keeps the graph.
             if payload ~= nil then
                 local payloadRelation = DocIntegers.classify(payload.version, PAYLOAD_VERSION)
                 local registry = WatchdogMigrations.Bound()
@@ -238,18 +240,20 @@ local function loadIndex(text)
                     and type(payload.graph) == "table" then
                     preset.graph = payload.graph
                     preset.layout = payload.layout
-                    if registry ~= nil then
+                    if registry ~= nil and LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil then
                         local variablesBefore = Util.Clone(preset.variables)
                         local layoutBefore = Util.Clone(preset.layout)
-                        local result = WatchdogMigrations.Walk(
-                            registry, preset.graph, preset.layout,
-                            { variables = preset.variables })
-                        if result == "refused" then
+                        local live, changed = WatchdogMigrations.Deserialize(preset.graph, registry, {
+                            onUnknown = "placeholder",
+                            layout = preset.layout,
+                            context = { variables = preset.variables },
+                        })
+                        if live == nil then
                             preset.graph = nil
                             preset.layout = layoutBefore
                             preset.variables = variablesBefore
                             stamp = false
-                        elseif result == "changed" then
+                        elseif changed then
                             local item = {
                                 preset = preset,
                                 variablesBefore = variablesBefore,

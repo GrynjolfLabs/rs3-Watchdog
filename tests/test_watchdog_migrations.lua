@@ -1,4 +1,4 @@
--- Saved graphs pick up Watchdog migrations 1 and 2 through the load doors.
+-- Saved graphs pick up Watchdog migrations 1 and 2 inside Deserialize.
 -- A test plants bytes, calls the door, and checks the graph, the layout,
 -- whether the alert can be armed, and the bytes left on disk.
 
@@ -1107,7 +1107,7 @@ function TestWatchdogMigrations:testANewerSchemaIsRefusedBeforeTheWalk()
 end
 
 -- An earlier migrate function rewrites the table, then Watchdog refuses.
--- Deserialize leaves that rewrite in place. The saved key must still be the paste.
+-- Deserialize restores the paste. The saved key is that paste, and the alert is not armed.
 function TestWatchdogMigrations:testImportOfARefusedGraphDoesNotSaveThePartialRewrite()
     local registry = Registry.new()
     registry:RegisterMigrate(function(data)
@@ -1236,6 +1236,7 @@ function TestWatchdogMigrations:testImportRefusedByALaterMigrateDoesNotSaveTheRe
     luaunit.assertEquals(doc.entries[1].graph.migrations.LibNodeGraphStd, 9)
     luaunit.assertNil(doc.entries[1].graph.migrations.Watchdog)
     luaunit.assertEquals(#doc.entries[1].graph.nodes, 2)
+    luaunit.assertEquals(doc.entries[1].layout, oldLayout())
     luaunit.assertEquals(runtime.alerts, {})
     local saved = untok(PersistentDB:GetString("scope_global_alert_1"))
     luaunit.assertEquals(saved.graph.nodes[1].controls.dismissOn, "mouse")
@@ -1243,4 +1244,66 @@ function TestWatchdogMigrations:testImportRefusedByALaterMigrateDoesNotSaveTheRe
     luaunit.assertEquals(saved.graph.migrations.LibNodeGraphStd, 9)
     luaunit.assertNil(saved.graph.migrations.Watchdog)
     luaunit.assertEquals(#saved.graph.nodes, 2)
+    luaunit.assertEquals(saved.layout, oldLayout())
+end
+
+-- One Deserialize builds the graph that is saved and armed.
+function TestWatchdogMigrations:testImportDeserializesOnceThenSavesAndArms()
+    PersistentDB:SetString("scope_global", token({
+        version = 3,
+        entries = {},
+    }))
+    local text = LibNodeGraph.Json.Default.encode({
+        schemaVersion = 1,
+        pluginVersion = "not-a-cursor",
+        entries = {
+            {
+                kind = "alert",
+                name = "Pasted",
+                enabled = true,
+                graph = oldGraph(),
+                layout = oldLayout(),
+            },
+        },
+    })
+    local calls = 0
+    local inner = LibNodeGraph.Deserialize
+    LibNodeGraph.Deserialize = function(...)
+        calls = calls + 1
+        return inner(...)
+    end
+    local runtime = { alerts = {} }
+    function runtime:AddAlert(id, name, live)
+        self.alerts[#self.alerts + 1] = { id = id, name = name, graph = live }
+    end
+    local doc = Store.Empty()
+    local list = {}
+    local edits = ScopeEdits.new({
+        store = Store,
+        runtime = runtime,
+        registry = self.registry,
+        bucket = function()
+            return doc, "global", list
+        end,
+    })
+
+    local _, imported = edits:ImportJson("global", text)
+    LibNodeGraph.Deserialize = inner
+
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(calls, 1)
+    luaunit.assertEquals(#runtime.alerts, 1)
+    luaunit.assertEquals(#list, 1)
+    luaunit.assertEquals(runtime.alerts[1].graph, list[1].graph)
+    local inputs = 0
+    for _, node in pairs(runtime.alerts[1].graph.nodes) do
+        local stored = node.unknown and node.unknown.type or node.typeKey
+        if stored == "trigger.player_input" then inputs = inputs + 1 end
+    end
+    luaunit.assertEquals(inputs, 1)
+    local saved = untok(PersistentDB:GetString("scope_global_alert_1"))
+    luaunit.assertEquals(saved.version, 1)
+    luaunit.assertEquals(saved.graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.npc_spawn")
+    luaunit.assertEquals(#saved.graph.nodes, 3)
 end
