@@ -244,15 +244,12 @@ function PresetVariableDialog.mountVariables(parent, opts)
     local variables = preset.variables or {}
     local graph
     if LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil and opts.registry ~= nil then
-        local ok, decoded = pcall(function()
-            return WatchdogMigrations.Deserialize(preset.graph, opts.registry, {
-                onUnknown = "placeholder",
-                layout = preset.layout,
-                context = { variables = preset.variables },
-            })
-        end)
-        if ok then
-            graph = decoded
+        graph = WatchdogMigrations.TryDeserialize(preset.graph, opts.registry, {
+            onUnknown = "placeholder",
+            layout = preset.layout,
+            context = { variables = preset.variables },
+        })
+        if graph ~= nil then
             Text.StripGraphText(graph)
         end
     end

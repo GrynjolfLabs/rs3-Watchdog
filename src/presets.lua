@@ -174,7 +174,7 @@ local function loadLegacy(dropRefused)
             local registry = WatchdogMigrations.Bound()
             if registry ~= nil and LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil then
                 local variablesBefore = Util.Clone(preset.variables)
-                local live = WatchdogMigrations.Deserialize(preset.graph, registry, {
+                local live = WatchdogMigrations.TryDeserialize(preset.graph, registry, {
                     onUnknown = "placeholder",
                     layout = preset.layout,
                     context = { variables = preset.variables },
@@ -243,7 +243,7 @@ local function loadIndex(text)
                     if registry ~= nil and LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil then
                         local variablesBefore = Util.Clone(preset.variables)
                         local layoutBefore = Util.Clone(preset.layout)
-                        local live, changed = WatchdogMigrations.Deserialize(preset.graph, registry, {
+                        local live, changed = WatchdogMigrations.TryDeserialize(preset.graph, registry, {
                             onUnknown = "placeholder",
                             layout = preset.layout,
                             context = { variables = preset.variables },
@@ -321,21 +321,42 @@ local function loadIndex(text)
             break
         end
     end
-    if payloadFailed and type(indexBefore) == "string" and PersistentDB ~= nil then
-        local restoredOk, stored = pcall(function()
-            return PersistentDB:SetString(INDEX_KEY, indexBefore)
-        end)
-        if restoredOk and stored == true then
-            for _, saved in ipairs(writtenPayloads) do
-                if type(saved.text) == "string" then
-                    pcall(function() PersistentDB:SetString(saved.key, saved.text) end)
-                end
+    -- A graph already at the current level is not walked again, so the old
+    -- marks must not sit next to it.
+    local function rollbackFailedPayload()
+        local function writeBack(key, text)
+            local ok, stored = pcall(function()
+                return PersistentDB:SetString(key, text)
+            end)
+            return ok and stored == true
+        end
+        if not writeBack(INDEX_KEY, indexBefore) then return end
+        local restoredKeys = {}
+        local allPayloadsRestored = true
+        for _, saved in ipairs(writtenPayloads) do
+            if type(saved.text) == "string" and writeBack(saved.key, saved.text) then
+                restoredKeys[saved.key] = true
+            else
+                allPayloadsRestored = false
             end
+        end
+        if allPayloadsRestored then
             for _, item in ipairs(withMarks) do
                 item.preset.variables = item.variablesBefore
                 dropPayload(item)
             end
+            return
         end
+        putIndex(doc)
+        for _, item in ipairs(withMarks) do
+            local key = payloadKey(item.preset.id)
+            if restoredKeys[key] and item.preset.graph ~= nil and not putPayload(item.preset) then
+                dropPayload(item)
+            end
+        end
+    end
+    if payloadFailed and type(indexBefore) == "string" and PersistentDB ~= nil then
+        rollbackFailedPayload()
     end
     return doc
 end

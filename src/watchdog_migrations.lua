@@ -130,4 +130,39 @@ function WatchdogMigrations.Deserialize(data, registry, opts)
     return graph, changed
 end
 
+-- A refusal or a throw puts the saved table back. Callers that keep walking
+-- treat nil as one graph that does not load. Import still calls Deserialize,
+-- so one bad paste still aborts before anything is inserted.
+---@param data LibNodeGraph.SerializedGraph
+---@param registry LibNodeGraph.Registry
+---@param opts { onUnknown: LibNodeGraph.OnUnknown|nil, layout: Watchdog.LayoutArray|nil, context: table|nil }|nil
+---@return LibNodeGraph.Graph|nil graph
+---@return boolean changed
+---@return string|nil err
+function WatchdogMigrations.TryDeserialize(data, registry, opts)
+    opts = opts or {}
+    local dataSnapshot = type(data) == "table" and Util.Clone(data) or nil
+    local layout = opts.layout
+    local layoutSnapshot = type(layout) == "table" and Util.Clone(layout) or nil
+    local variables = type(opts.context) == "table" and opts.context.variables or nil
+    local variableSnapshot = type(variables) == "table" and Util.Clone(variables) or nil
+    local ok, graph, changed = pcall(function()
+        return WatchdogMigrations.Deserialize(data, registry, opts)
+    end)
+    if ok and graph ~= nil then
+        return graph, changed == true, nil
+    end
+    if dataSnapshot ~= nil then restore(data, dataSnapshot) end
+    if layoutSnapshot ~= nil then restore(layout, layoutSnapshot) end
+    if variableSnapshot ~= nil then restore(variables, variableSnapshot) end
+    local err = nil
+    if not ok then
+        err = tostring(graph)
+        if type(log) == "function" then
+            log("Watchdog: could not read a saved graph - " .. err)
+        end
+    end
+    return nil, false, err
+end
+
 return WatchdogMigrations

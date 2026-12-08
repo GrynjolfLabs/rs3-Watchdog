@@ -8,6 +8,7 @@ local Presets = require("src/presets")
 local Packs = require("src/packs")
 local PackRows = require("src/pack_rows")
 local PresetVariableDialog = require("src/ui/preset_variable_dialog")
+local WatchdogMigrations = require("src/watchdog_migrations")
 local ChatPermission = require("src/nodes/chat_permission")
 local ChatPermissionNotice = require("src/ui/chat_permission_notice")
 
@@ -107,23 +108,61 @@ function PresetNewAlertDialog.mountNewAlert(parent, opts)
         return width
     end
 
+    local function showCreateError(err)
+        if feedback ~= nil then
+            feedback.content = err or "Could not create the alert."
+        end
+    end
+
+    local function mountVariableDialog(captured, create)
+        PresetVariableDialog.mountVariables(parent, {
+            preset = captured,
+            registry = opts.registry,
+            onCreate = function(answers)
+                return create(answers)
+            end,
+        })
+    end
+
+    -- Step 2 can drop a mark. A cursor this build does not know fails here,
+    -- instead of opening the variable dialog.
     ---@param captured Watchdog.Preset|Watchdog.PackAlertPreset
     ---@param create fun(answers: any[]|nil): integer|nil, string|nil
     local function openPreset(captured, create)
-        if presetHasVariables(captured) then
-            PresetVariableDialog.mountVariables(parent, {
-                preset = captured,
-                registry = opts.registry,
-                onCreate = function(answers)
-                    return create(answers)
-                end,
-            })
+        if not presetHasVariables(captured) then
+            local id, err = create(nil)
+            if id == nil and err ~= "variables" then
+                showCreateError(err)
+            end
             return
         end
-        local id, err = create(nil)
-        if id == nil and err ~= "variables" and feedback ~= nil then
-            feedback.content = err or "Could not create the alert."
+        if opts.registry ~= nil
+            and LibNodeGraph ~= nil
+            and LibNodeGraph.Deserialize ~= nil
+            and type(captured.graph) == "table"
+        then
+            local graph = WatchdogMigrations.TryDeserialize(captured.graph, opts.registry, {
+                onUnknown = "placeholder",
+                layout = captured.layout,
+                context = { variables = captured.variables },
+            })
+            if graph == nil then
+                showCreateError("Could not copy the preset graph.")
+                return
+            end
         end
+        if not presetHasVariables(captured) then
+            local id, err = create(nil)
+            if err == "variables" then
+                mountVariableDialog(captured, create)
+                return
+            end
+            if id == nil then
+                showCreateError(err)
+            end
+            return
+        end
+        mountVariableDialog(captured, create)
     end
 
     beginRename = function(preset)

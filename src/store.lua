@@ -595,8 +595,9 @@ end
 -- saved document, before RestoreAll arms. A data load writes the alert key
 -- only when that table changed. When identity is set, a nil graph is dropped
 -- from memory so that alert does not fire. The previous bytes stay.
--- When identity is nil, this does not save. That path is the legacy bucket.
--- The startup copy saves the new alert keys.
+-- A throw is that same nil graph for the one alert. When identity is nil,
+-- this does not save. That path is the legacy bucket. The startup copy
+-- saves the new alert keys.
 --
 -- A snapshot integer below current is recorded in pendingSnapshotStamp.
 -- It is written as current only when Deserialize keeps the graph. A refusal
@@ -617,7 +618,7 @@ local function migrateSavedGraphs(entries, identity)
                     local ran = LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil
                     local graph, changed
                     if ran then
-                        graph, changed = WatchdogMigrations.Deserialize(entry.graph, registry, {
+                        graph, changed = WatchdogMigrations.TryDeserialize(entry.graph, registry, {
                             onUnknown = "placeholder",
                             layout = entry.layout,
                         })

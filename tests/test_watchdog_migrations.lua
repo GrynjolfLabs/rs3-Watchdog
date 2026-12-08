@@ -302,6 +302,43 @@ function TestWatchdogMigrations:testASnapshotBelowOneAndALevelAboveTwoLeavesTheB
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), before)
 end
 
+function TestWatchdogMigrations:testAThrowingGraphDoesNotStopTheRestOfTheScope()
+    local function alert(id, name)
+        return { id = id, kind = "alert", name = name, enabled = true }
+    end
+    local broken = token({
+        version = 1,
+        graph = { version = 1, nodes = { {} }, connections = {} },
+        layout = {},
+    })
+    PersistentDB:SetString("scope_global", token({
+        version = 3,
+        entries = { alert(1, "First"), alert(2, "Broken"), alert(3, "Third") },
+    }))
+    PersistentDB:SetString("scope_global_alert_1", token({
+        version = 1,
+        graph = oldGraph(),
+        layout = oldLayout(),
+    }))
+    PersistentDB:SetString("scope_global_alert_2", broken)
+    PersistentDB:SetString("scope_global_alert_3", token({
+        version = 1,
+        graph = oldGraph(),
+        layout = oldLayout(),
+    }))
+
+    local loaded, unread = Store.LoadScope("global")
+
+    luaunit.assertEquals(unread, { "Broken" })
+    luaunit.assertEquals(loaded.entries[1].graph.nodes[2].type, "trigger.npc_spawn")
+    luaunit.assertEquals(loaded.entries[1].graph.migrations.Watchdog, 2)
+    luaunit.assertNil(loaded.entries[2].graph)
+    luaunit.assertEquals(loaded.entries[3].graph.nodes[2].type, "trigger.npc_spawn")
+    luaunit.assertEquals(loaded.entries[3].graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_2"), broken)
+    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 2)
+end
+
 function TestWatchdogMigrations:testAPresetPayloadBelowOneAndALevelAboveTwoLeavesTheBytes()
     local graph = oldGraph()
     graph.migrations = { Watchdog = 3 }
@@ -812,6 +849,158 @@ function TestWatchdogMigrations:testAFailedPayloadWriteRestoresThePresetIndex()
     luaunit.assertEquals(PersistentDB:GetString("scope_presets_3"), payloadBefore)
 end
 
+local function markedSpawnPreset(id, name)
+    return {
+        id = id,
+        name = name,
+        variables = {
+            { nodeId = 4, pinName = "nameMatch" },
+            { nodeId = 4, pinName = "mineOnly" },
+        },
+    }
+end
+
+function TestWatchdogMigrations:testALaterPayloadFailureRestoresTheEarlierGraph()
+    PersistentDB:SetString("scope_presets", token({
+        version = 2,
+        presets = { markedSpawnPreset(3, "First"), markedSpawnPreset(4, "Second") },
+    }))
+    local first = token({
+        version = 1,
+        graph = spawnPresetGraph(),
+        layout = { { id = 4, x = 1, y = 2 } },
+    })
+    local second = token({
+        version = 1,
+        graph = spawnPresetGraph(),
+        layout = { { id = 4, x = 3, y = 4 } },
+    })
+    PersistentDB:SetString("scope_presets_3", first)
+    PersistentDB:SetString("scope_presets_4", second)
+    local indexBefore = PersistentDB:GetString("scope_presets")
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        if key == "scope_presets_4" then return false end
+        return inner(self, key, value)
+    end
+
+    local loaded = Presets.Load()
+
+    luaunit.assertNil(loaded.presets[1].graph)
+    luaunit.assertNil(loaded.presets[2].graph)
+    luaunit.assertEquals(loaded.presets[1].variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+        { nodeId = 4, pinName = "mineOnly" },
+    })
+    luaunit.assertEquals(loaded.presets[2].variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+        { nodeId = 4, pinName = "mineOnly" },
+    })
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets"), indexBefore)
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets_3"), first)
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets_4"), second)
+end
+
+function TestWatchdogMigrations:testAFailedPayloadRollbackKeepsTheMigratedGraphWithItsMarks()
+    PersistentDB:SetString("scope_presets", token({
+        version = 2,
+        presets = { markedSpawnPreset(3, "First"), markedSpawnPreset(4, "Second") },
+    }))
+    local first = token({
+        version = 1,
+        graph = spawnPresetGraph(),
+        layout = { { id = 4, x = 1, y = 2 } },
+    })
+    local second = token({
+        version = 1,
+        graph = spawnPresetGraph(),
+        layout = { { id = 4, x = 3, y = 4 } },
+    })
+    PersistentDB:SetString("scope_presets_3", first)
+    PersistentDB:SetString("scope_presets_4", second)
+    local writes = 0
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        if key == "scope_presets_4" then return false end
+        if key == "scope_presets_3" then
+            writes = writes + 1
+            if writes > 1 then return false end
+        end
+        return inner(self, key, value)
+    end
+
+    local loaded = Presets.Load()
+    local payload = untok(PersistentDB:GetString("scope_presets_3"))
+    local index = untok(PersistentDB:GetString("scope_presets"))
+
+    luaunit.assertEquals(loaded.presets[1].graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(loaded.presets[1].graph.nodes[1].type, "trigger.npc_spawn")
+    luaunit.assertEquals(loaded.presets[1].variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+    })
+    luaunit.assertNil(loaded.presets[2].graph)
+    luaunit.assertEquals(payload.graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(payload.graph.nodes[1].type, "trigger.npc_spawn")
+    luaunit.assertEquals(index.presets[1].variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+    })
+    luaunit.assertEquals(index.presets[2].variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+    })
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets_4"), second)
+
+    PersistentDB.SetString = inner
+    local again = Presets.Load()
+    luaunit.assertEquals(again.presets[1].graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(again.presets[1].variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+    })
+    luaunit.assertEquals(untok(PersistentDB:GetString("scope_presets_3")).graph.migrations.Watchdog, 2)
+end
+
+function TestWatchdogMigrations:testAThrowingPresetPayloadDoesNotStopTheRestOfTheIndex()
+    local current = {
+        version = 1,
+        migrations = { Watchdog = 2 },
+        nodes = { { id = 1, type = "fixture.note", controls = {} } },
+        connections = {},
+    }
+    local stale = token({ version = 0, graph = current, layout = {} })
+    local broken = token({
+        version = 1,
+        graph = { version = 1, nodes = { {} }, connections = {} },
+        layout = {},
+    })
+    PersistentDB:SetString("scope_presets", token({
+        version = 2,
+        presets = {
+            { id = 1, name = "Current", variables = {} },
+            { id = 2, name = "Broken", variables = {} },
+            markedSpawnPreset(3, "Old"),
+        },
+    }))
+    PersistentDB:SetString("scope_presets_1", stale)
+    PersistentDB:SetString("scope_presets_2", broken)
+    PersistentDB:SetString("scope_presets_3", token({
+        version = 1,
+        graph = spawnPresetGraph(),
+        layout = { { id = 4, x = 1, y = 2 } },
+    }))
+
+    local loaded = Presets.Load()
+
+    luaunit.assertEquals(#loaded.presets, 3)
+    luaunit.assertEquals(untok(PersistentDB:GetString("scope_presets_1")).version, 1)
+    luaunit.assertEquals(loaded.presets[1].graph.migrations.Watchdog, 2)
+    luaunit.assertNil(loaded.presets[2].graph)
+    luaunit.assertEquals(PersistentDB:GetString("scope_presets_2"), broken)
+    luaunit.assertEquals(loaded.presets[3].graph.nodes[1].type, "trigger.npc_spawn")
+    luaunit.assertEquals(loaded.presets[3].graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(loaded.presets[3].variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+    })
+end
+
 function TestWatchdogMigrations:testLegacyPresetsCopyDoesNotWriteTheOldKey()
     local text = LibNodeGraph.Json.Default.encode({
         version = 1,
@@ -990,6 +1179,88 @@ function TestWatchdogMigrations:testPackAlertPresetDropsARemovedMarkAndStoresLev
     luaunit.assertEquals(snapshot.graph.nodes[1].type, "trigger.npc_spawn")
     luaunit.assertEquals(entry.graph.migrations.Watchdog, 2)
     luaunit.assertEquals(entry.graph.nodes[1].type, "trigger.npc_spawn")
+end
+
+function TestWatchdogMigrations:testPackCopyAsksForTheMarksThatRemain()
+    self.registry:RegisterNodeType("trigger.npc_spawn", {
+        category = "trigger",
+        pins = {
+            { name = "nameMatch", kind = "data", direction = "in", dataType = "matcher" },
+            { name = "Spawned", kind = "exec", direction = "out" },
+        },
+        run = function() end,
+    })
+    local snapshot = {
+        name = "Pack spawn",
+        graph = spawnPresetGraph(),
+        variables = {
+            { nodeId = 4, pinName = "nameMatch" },
+            { nodeId = 4, pinName = "mineOnly" },
+        },
+    }
+    local bucket = Store.Empty()
+
+    local entry, _, _, err = PresetCopy.InstantiateSnapshot(bucket, snapshot, self.registry)
+
+    luaunit.assertNil(entry)
+    luaunit.assertEquals(err, "variables")
+    luaunit.assertEquals(bucket.entries, {})
+    luaunit.assertEquals(snapshot.variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+    })
+    luaunit.assertEquals(snapshot.graph.migrations.Watchdog, 2)
+
+    local created, live, _, baked = PresetCopy.InstantiateSnapshot(bucket, snapshot, self.registry, {
+        "kept",
+    })
+    luaunit.assertNil(baked)
+    luaunit.assertEquals(created.name, "Pack spawn")
+    luaunit.assertEquals(live:GetControl(4, "nameMatch").needle, "kept")
+end
+
+function TestWatchdogMigrations:testARemovedMarkDoesNotAskForAnAnswer()
+    local snapshot = {
+        name = "Pack spawn",
+        graph = spawnPresetGraph(),
+        variables = { { nodeId = 4, pinName = "mineOnly" } },
+    }
+    local bucket = Store.Empty()
+
+    local entry, _, _, err = PresetCopy.InstantiateSnapshot(bucket, snapshot, self.registry)
+
+    luaunit.assertNil(err)
+    luaunit.assertEquals(entry.name, "Pack spawn")
+    luaunit.assertEquals(#bucket.entries, 1)
+    luaunit.assertEquals(snapshot.variables, {})
+    luaunit.assertEquals(snapshot.graph.nodes[1].type, "trigger.npc_spawn")
+    luaunit.assertEquals(snapshot.graph.migrations.Watchdog, 2)
+end
+
+function TestWatchdogMigrations:testACursorAboveCurrentFailsBeforeItAsksForVariables()
+    local graph = spawnPresetGraph()
+    graph.migrations = { Watchdog = 3 }
+    local snapshot = {
+        name = "Future",
+        graph = graph,
+        variables = {
+            { nodeId = 4, pinName = "nameMatch" },
+            { nodeId = 4, pinName = "mineOnly" },
+        },
+    }
+    local bucket = Store.Empty()
+
+    local entry, _, _, err = PresetCopy.InstantiateSnapshot(bucket, snapshot, self.registry)
+
+    luaunit.assertNil(entry)
+    luaunit.assertEquals(err, "Could not copy the preset graph.")
+    luaunit.assertEquals(bucket.entries, {})
+    luaunit.assertEquals(snapshot.variables, {
+        { nodeId = 4, pinName = "nameMatch" },
+        { nodeId = 4, pinName = "mineOnly" },
+    })
+    luaunit.assertEquals(snapshot.graph.migrations.Watchdog, 3)
+    luaunit.assertEquals(snapshot.graph.nodes[1].type, "trigger.entity_spawn")
+    luaunit.assertEquals(snapshot.graph.nodes[1].controls.mineOnly, true)
 end
 
 function TestWatchdogMigrations:testImportWalksThePasteAndLeavesTheScopeAlone()
