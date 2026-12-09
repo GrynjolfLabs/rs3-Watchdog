@@ -169,7 +169,7 @@ function TestWindowChrome:testMaximizeUsesNativeButtonAndToolbarCursor()
     local button = self.nativeButtons[1]
     luaunit.assertIs(self.resize.maxHit, button.root)
     luaunit.assertEquals({ button.options.width, button.options.height }, { 20, 20 })
-    luaunit.assertIs(button.options.hoverCursor, config.Cursor.CURSOR_BLANK)
+    luaunit.assertEquals(button.options.hoverCursor, -1)
     luaunit.assertEquals(button.tooltip.options.text, "Maximize window")
     luaunit.assertIs(self.resize.maxIcon.parent, self.overlay)
     luaunit.assertTrue(self.resize.maxIcon.clickthrough)

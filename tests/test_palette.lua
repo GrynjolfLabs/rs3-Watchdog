@@ -15,9 +15,8 @@ local Theme = require("src/ui/theme")
 
 TestPalette = {}
 
--- Two live Node Types per category, alphabetically bracketing the unavailable entries
--- ("Alarm"/"Zebra Trigger" bracket the trigger unavailable entries; "Alert Action"
--- brackets low, nothing brackets high in action since "Zap" isn't used here).
+-- Live types around the one permanent unavailable action. Triggers have no
+-- unavailable rows. Text to Speech sorts after Alert Action.
 local function fakeRegistry()
     return {
         nodeTypes = {
@@ -59,8 +58,8 @@ function TestPalette:testUnfilteredOpenInterleavesUnavailableAlphabeticallyPerCa
     for _, r in ipairs(items) do names[#names + 1] = r.displayName end
 
     luaunit.assertEquals(names, {
-        "Alarm", "Overhead Text", "Sound Fired", "Zebra Trigger",
-        "Alert Action", "Overhead", "Request Focus", "Text to Speech",
+        "Alarm", "Zebra Trigger",
+        "Alert Action", "Text to Speech",
     })
 end
 
@@ -79,8 +78,8 @@ function TestPalette:testUnavailableRowsCarryNoTypeKeyOrTargetPin()
         end
     end
     for _, r in ipairs(itemRows(self.palette.rows)) do
-        if r.displayName == "Overhead Text" then
-            luaunit.assertEquals(r.description, "no overhead-text event")
+        if r.displayName == "Text to Speech" then
+            luaunit.assertEquals(r.description, "needs API support")
         end
     end
 end
@@ -101,12 +100,13 @@ function TestPalette:testUnavailableRowIsInertUnderRowAt()
     self.palette:Open(self.registry, nil, { screenX = 10, screenY = 10, anchorGX = 0, anchorGY = 0 })
     self.palette:Draw(mockCanvas(), 0, 0, 800, 600, -1, -1)
 
-    -- Row order (see interleave test): 1 header, 2 Alarm, 3 Overhead Text (unavailable), ...
+    -- Row order: 1 trigger header, 2 Alarm, 3 Zebra Trigger, 4 action header,
+    -- 5 Alert Action, 6 Text to Speech (unavailable).
     local rowH, pad, px, py = Theme.PALETTE_ROW_H, Theme.PALETTE_PAD, 10, 10
     local function midY(rowIndex) return py + pad + (rowIndex - 1) * rowH + math.floor(rowH / 2) end
     local mx = px + 50
 
-    luaunit.assertIsNil(self.palette:RowAt(mx, midY(3)))
+    luaunit.assertIsNil(self.palette:RowAt(mx, midY(6)))
 
     local live = self.palette:RowAt(mx, midY(2))
     luaunit.assertNotNil(live)
@@ -124,12 +124,12 @@ function TestPalette:testDrawShowsDimmedReasonOnUnavailableRowsOnly()
     luaunit.assertNotNil(byText["Alarm"])
     luaunit.assertEquals(byText["Alarm"].color, Theme.Vec4(Theme.COL_PALETTE_TEXT))
 
-    luaunit.assertNotNil(byText["Overhead Text"])
-    luaunit.assertEquals(byText["Overhead Text"].color, Theme.Vec4(Theme.COL_PALETTE_TEXT_DIM))
-    local overheadDesc = " - no overhead-text event"
-    luaunit.assertNotNil(byText[overheadDesc],
-        "expected an inline description drawn for the unavailable Overhead Text row")
-    luaunit.assertEquals(byText[overheadDesc].color, Theme.Vec4(Theme.COL_PALETTE_TEXT_DIM))
+    luaunit.assertNotNil(byText["Text to Speech"])
+    luaunit.assertEquals(byText["Text to Speech"].color, Theme.Vec4(Theme.COL_PALETTE_TEXT_DIM))
+    local speechDesc = " - needs API support"
+    luaunit.assertNotNil(byText[speechDesc],
+        "expected an inline description drawn for the unavailable Text to Speech row")
+    luaunit.assertEquals(byText[speechDesc].color, Theme.Vec4(Theme.COL_PALETTE_TEXT_DIM))
 end
 
 function TestPalette:testDrawShowsInlineDescriptionOnLiveNodeType()
@@ -178,7 +178,7 @@ end
 function TestPalette:testScrollbarOnlyWhenListOverflows()
     self.palette:Open(self.registry, nil, { screenX = 10, screenY = 10, anchorGX = 0, anchorGY = 0 })
 
-    -- Tall draw rect: all 10 rows (2 headers + 8 items) fit, so no scrollbar.
+    -- Tall draw rect: all 6 rows (2 headers + 4 items) fit, so no scrollbar.
     self.palette:Draw(mockCanvas(), 0, 0, 800, 600, -1, -1)
     luaunit.assertIsNil(self.palette.rect.scrollbar)
     luaunit.assertEquals(self.palette.maxScroll, 0)

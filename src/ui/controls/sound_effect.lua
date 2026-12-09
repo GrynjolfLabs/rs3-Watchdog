@@ -10,8 +10,9 @@ local SoundEffect = {}
 SoundEffect.EMPTY_PACK = "Another plugin can register sounds"
 SoundEffect.BUILTIN_PLACEHOLDER = "Sound name"
 
--- id.Sound is userdata in the client and a table in tests. pairs sees the
--- names either way. Built once per source so a draw does not walk them again.
+-- id.Sound is userdata in the client. pairs yields the numeric id, then the
+-- name. Tests pass a table of that shape. Built once per source so a draw
+-- does not walk them again.
 local catalogSource = nil
 local catalog = nil
 
