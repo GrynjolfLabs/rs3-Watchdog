@@ -293,9 +293,13 @@ function TestDropDismissOnLoad:setUp()
         UNKNOWN_TYPE = require("registry").UNKNOWN_TYPE,
     }
     PersistentDB = fakeDb()
+    self.registry = require("registry").new()
+    require("src/watchdog_migrations").Register(self.registry)
+    require("src/watchdog_migrations").Bind(self.registry)
 end
 
 function TestDropDismissOnLoad:tearDown()
+    require("src/watchdog_migrations").Bind(nil)
     LibNodeGraph = self.savedGraph
     PersistentDB = self.savedDb
 end
@@ -387,7 +391,7 @@ function TestDropDismissOnLoad:testImportRewritesDismissOnBeforePinDefaults()
     }))
     local doc = Store.Empty()
 
-    local ok = Export.Import(doc, text)
+    local ok = Export.Import(doc, text, { registry = self.registry })
     luaunit.assertTrue(ok)
     local alert = doc.entries[1].children[1]
     assertRawMouseRewrite(alert.graph, alert.layout)
@@ -397,6 +401,7 @@ end
 -- Library presets are migrated there, so Instantiate does not migrate again.
 function TestDropDismissOnLoad:testSnapshotCopyRewritesDismissOnBeforePinDefaults()
     local registry = require("registry").new()
+    require("src/watchdog_migrations").Register(registry)
     local runtime = {
         effects = { Dismiss = function() end, PushStack = function() end },
         mouseActivityTick = 0,

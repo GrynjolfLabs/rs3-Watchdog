@@ -51,6 +51,7 @@ function TestMainTiming:setUp()
 end
 
 function TestMainTiming:tearDown()
+    require("src/watchdog_migrations").Bind(nil)
     if Watchdog and Watchdog.Stop then Watchdog.Stop() end
     for _, name in ipairs(globals) do _G[name] = self.saved[name] end
 end
@@ -237,6 +238,72 @@ function TestMainTiming:testFailedToastAnchorWriteLeavesThePreviousBytesAndOnlyL
     luaunit.assertEquals(data.watchdog_toast_anchor, previous)
     luaunit.assertEquals(windows, 0)
     luaunit.assertStrContains(table.concat(logged, "\n"), "toast")
+end
+
+function TestMainTiming:testInfoboxAnchorLoadsFromItsOwnKey()
+    local data = { watchdog_infobox_anchor = "{\"x\":40,\"y\":70}" }
+    local db = {
+        data = data,
+        GetString = function(self, key) return self.data[key] end,
+        SetString = function(self, key, value)
+            self.data[key] = value
+            return true
+        end,
+    }
+    self:reloadWithPlayer(7, db)
+
+    local x, y = self.runtime.infobox:GetAnchor()
+    luaunit.assertEquals(x, 40)
+    luaunit.assertEquals(y, 70)
+end
+
+function TestMainTiming:testResettingTheInfoboxWritesOnlyItsAnchorKey()
+    local data = {}
+    local db = {
+        data = data,
+        GetString = function(self, key) return self.data[key] end,
+        SetString = function(self, key, value)
+            self.data[key] = value
+            return true
+        end,
+    }
+    self:reloadWithPlayer(7, db)
+
+    self.runtime.infobox:ResetAnchor()
+
+    luaunit.assertNil(data.scope_global)
+    luaunit.assertNil(data.global)
+    local pos = LibNodeGraph.Json.Default.decode(data.watchdog_infobox_anchor)
+    luaunit.assertEquals(pos.x, 8)
+    luaunit.assertEquals(pos.y, 8)
+end
+
+function TestMainTiming:testFailedInfoboxAnchorWriteLeavesThePreviousBytesAndOnlyLogs()
+    local previous = "{\"x\":4,\"y\":5}"
+    local data = { watchdog_infobox_anchor = previous }
+    local logged = {}
+    local windows = 0
+    log = function(message) logged[#logged + 1] = tostring(message) end
+    prettyui = {
+        Window = {
+            new = function()
+                windows = windows + 1
+                return {}
+            end,
+        },
+    }
+    PersistentDB = {
+        data = data,
+        GetString = function(self, key) return self.data[key] end,
+        SetString = function() return false end,
+    }
+
+    self.runtime.infobox:ResetAnchor()
+
+    luaunit.assertEquals(data.watchdog_infobox_anchor, previous)
+    luaunit.assertEquals(windows, 0)
+    luaunit.assertStrContains(table.concat(logged, "\n"), "infobox")
+    luaunit.assertNil(data.scope_global)
 end
 
 function TestMainTiming:testDurationIsIndependentOfFrameRate()

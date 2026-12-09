@@ -1,6 +1,6 @@
 -- Exercises store.lua's `global` Bucket + Entry-tree model (#86): the tree helpers (mint id,
 -- walk leaves, find/insert/delete by id - all id-keyed, name-agnostic), the id-keyed mutators
--- (SetEnabled, UpdateAlertGraph), RestoreAll over alert leaves, and the persistence round-trip
+-- (SetEnabled, UpdateAlertGraph), the live alerts LoadScope returns, and the persistence round-trip
 -- under the un-prefixed `global` key.
 --
 -- store.lua reaches its dependencies as globals - `LibNodeGraph` (Serialize/Deserialize/Json)
@@ -23,6 +23,7 @@ LibNodeGraph = {
 }
 
 local Store = require("src/store")
+local WatchdogMigrations = require("src/watchdog_migrations")
 local Registry = require("registry")
 local Node = require("src/ui/node")
 local Compress = require("src/compress")
@@ -56,7 +57,18 @@ function TestStore:setUp()
 end
 
 function TestStore:tearDown()
+    WatchdogMigrations.Bind(nil)
     PersistentDB = nil
+end
+
+local function armSaved(registry, doc)
+    WatchdogMigrations.Bind(registry)
+    for _, entry in ipairs(Store.Leaves(doc)) do
+        Store.SaveAlert("global", entry)
+    end
+    Store.SaveScope("global", doc)
+    local _, _, _, restored = Store.LoadScope("global")
+    return restored
 end
 
 local function graphWithOneNode(registry)
@@ -101,18 +113,15 @@ function TestStore:testLoadOnFreshInstallIsEmptyBucket()
     luaunit.assertEquals(doc.entries, {})
 end
 
-function TestStore:testBucketRoundTripsVersionEntriesAndAnchor()
+function TestStore:testBucketRoundTripsVersionAndEntries()
     local doc = Store.Empty()
     seedAlert(self, doc, "alpha", true)
-    Store.SetInfoBoxAnchor(doc, 12, 34)
 
     local reloaded = saveAndReload(doc)
 
     luaunit.assertEquals(reloaded.version, 2)
     luaunit.assertEquals(#reloaded.entries, 1)
     luaunit.assertEquals(reloaded.entries[1].name, "alpha")
-    local x, y = Store.GetInfoBoxAnchor(reloaded)
-    luaunit.assertEquals({ x, y }, { 12, 34 })
 end
 
 --- Entry-tree helpers: MintId ------------------------------------------------------------
@@ -723,8 +732,7 @@ function TestStore:testUpdateAlertGraphRewritesGraphById()
     luaunit.assertTrue(Store.UpdateAlertGraph(doc, id, graph, {}))
 
     local reloaded = saveAndReload(doc)
-    local restored = Store.RestoreAll(reloaded, self.registry)
-    luaunit.assertEquals(#restored[1].graph:GetNodes(), 2)
+    luaunit.assertEquals(#reloaded.entries[1].graph.nodes, 2)
 end
 
 function TestStore:testUpdateAlertGraphPreservesEnabled()
@@ -739,15 +747,14 @@ function TestStore:testUpdateAlertGraphReturnsFalseForUnknownId()
     luaunit.assertFalse(Store.UpdateAlertGraph(Store.Empty(), 999, graphWithOneNode(self.registry), {}))
 end
 
---- RestoreAll: every alert leaf comes back live, in tree order, with id + flag ------------
+--- LoadScope: every alert leaf comes back live, in tree order, with id + flag ------------
 
-function TestStore:testRestoreAllReturnsEveryLeafLiveWithIdAndFlag()
+function TestStore:testLoadScopeReturnsEveryLeafLiveWithIdAndFlag()
     local doc = Store.Empty()
     local a = seedAlert(self, doc, "alpha", true)
     local b = seedAlert(self, doc, "beta", false)
 
-    local reloaded = saveAndReload(doc)
-    local restored = Store.RestoreAll(reloaded, self.registry)
+    local restored = armSaved(self.registry, doc)
 
     luaunit.assertEquals(#restored, 2)
     luaunit.assertEquals(restored[1].id, a)
@@ -760,24 +767,28 @@ function TestStore:testRestoreAllReturnsEveryLeafLiveWithIdAndFlag()
     luaunit.assertEquals(#restored[2].graph:GetNodes(), 1)
 end
 
-function TestStore:testRestoreAllWalksNestedAlertLeaves()
+function TestStore:testLoadScopeWalksNestedAlertLeaves()
     local doc = Store.Empty()
     local groupId = Store.MintId(doc)
     Store.InsertEntry(doc, Store.NewGroupEntry(groupId, "group", true, {}))
     seedAlert(self, doc, "nested", true, groupId)
 
-    local restored = Store.RestoreAll(doc, self.registry)
+    local restored = armSaved(self.registry, doc)
     luaunit.assertEquals(#restored, 1)
     luaunit.assertEquals(restored[1].name, "nested")
 end
 
--- Older/hand-built entries may omit `enabled`; RestoreAll must treat a missing flag as enabled.
+-- Older/hand-built entries may omit `enabled`; a load treats a missing flag as enabled.
 function TestStore:testMissingEnabledRestoresAsTrue()
     local doc = Store.Empty()
-    local id = seedAlert(self, doc, "alpha", true)
-    Store.FindById(doc, id).enabled = nil -- simulate an entry written without the flag
-
-    local restored = Store.RestoreAll(doc, self.registry)
+    local id = seedAlert(self, doc, "bare", true)
+    Store.SaveAlert("global", Store.FindById(doc, id))
+    PersistentDB:SetString("scope_global", Compress.compress(LibNodeGraph.Json.Default.encode({
+        version = 3,
+        entries = { { id = id, kind = "alert", name = "bare" } },
+    })))
+    WatchdogMigrations.Bind(self.registry)
+    local _, _, _, restored = Store.LoadScope("global")
     luaunit.assertEquals(restored[1].enabled, true)
 end
 
@@ -811,7 +822,7 @@ local function bucketWithUnknownNode()
 end
 
 function TestStore:testUnknownNodeLoadsAsPlaceholderNotSkipped()
-    local restored = Store.RestoreAll(bucketWithUnknownNode(), self.registry)
+    local restored = armSaved(self.registry, bucketWithUnknownNode())
 
     luaunit.assertEquals(#restored, 1)
     luaunit.assertEquals(restored[1].name, "alpha")
@@ -825,7 +836,7 @@ function TestStore:testUnknownNodeLoadsAsPlaceholderNotSkipped()
 end
 
 function TestStore:testPlaceholderRoundTripsLosslesslyWhileTypeAbsent()
-    local first = Store.RestoreAll(bucketWithUnknownNode(), self.registry)[1]
+    local first = armSaved(self.registry, bucketWithUnknownNode())[1]
 
     -- Re-persist the restored (placeholder-bearing) graph exactly as the editor autosave loop
     -- would - the unknown node must re-emit its ORIGINAL type + controls verbatim.
@@ -837,13 +848,13 @@ function TestStore:testPlaceholderRoundTripsLosslesslyWhileTypeAbsent()
     luaunit.assertEquals(entry.graph.nodes[2].type, "action.overlay")
     luaunit.assertEquals(entry.graph.nodes[2].controls.text, "hi")
 
-    local second = Store.RestoreAll(reloaded, self.registry)
+    local second = armSaved(self.registry, reloaded)
     luaunit.assertEquals(#second[1].graph:GetNodes(), 2)
     luaunit.assertEquals(#second[1].graph:GetConnections(), 1)
 end
 
 function TestStore:testKnownNodesStillFireAlongsideAPlaceholder()
-    local restored = Store.RestoreAll(bucketWithUnknownNode(), self.registry)
+    local restored = armSaved(self.registry, bucketWithUnknownNode())
     luaunit.assertEquals(restored[1].graph:Fire(1), nil)
 end
 
@@ -859,7 +870,7 @@ function TestStore:testPlaceholderRestoresToRealNodeWhenTypeReturns()
         run = function() end,
     })
 
-    local restored = Store.RestoreAll(bucketWithUnknownNode(), self.registry)
+    local restored = armSaved(self.registry, bucketWithUnknownNode())
 
     local nodes = restored[1].graph:GetNodes()
     luaunit.assertEquals(#nodes, 2)
@@ -870,28 +881,47 @@ function TestStore:testPlaceholderRestoresToRealNodeWhenTypeReturns()
     luaunit.assertEquals(#restored[1].graph:GetConnections(), 1)
 end
 
---- InfoBox Area anchor (#41) --------------------------------------------------------------
+--- InfoBox strip position: its own plain string, not a scope field (#41) -----
 
-function TestStore:testGetInfoBoxAnchorNilOnFreshBucket()
-    local x, y = Store.GetInfoBoxAnchor(Store.Empty())
+function TestStore:testInfoBoxAnchorIsAPlainStringBesideTheScope()
+    local x, y = Store.LoadInfoBoxAnchor()
     luaunit.assertNil(x)
     luaunit.assertNil(y)
+
+    luaunit.assertTrue(Store.SaveInfoBoxAnchor(12, 34))
+
+    local text = PersistentDB:GetString("watchdog_infobox_anchor")
+    luaunit.assertNotEquals(text:sub(1, 3), "WD1")
+    x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 12, 34 })
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("global"))
 end
 
-function TestStore:testSetInfoBoxAnchorRoundTrips()
-    local doc = Store.Empty()
-    Store.SetInfoBoxAnchor(doc, 12, 34)
-    local x, y = Store.GetInfoBoxAnchor(doc)
-    luaunit.assertEquals({ x, y }, { 12, 34 })
+function TestStore:testAnAlreadySplitScopeIsNotMinedForTheInfoboxAnchor()
+    local stored = Compress.compress(LibNodeGraph.Json.Default.encode({
+        version = 3,
+        entries = {},
+        infoboxAnchor = { x = 12, y = 34 },
+    }))
+    PersistentDB:SetString("scope_global", stored)
+
+    local loaded = Store.LoadScope("global")
+
+    luaunit.assertEquals(PersistentDB:GetString("scope_global"), stored)
+    luaunit.assertNil(loaded.infoboxAnchor)
+    luaunit.assertNil(Store.LoadInfoBoxAnchor())
 end
 
-function TestStore:testInfoBoxAnchorSurvivesSaveAndLoad()
+function TestStore:testAnInfoboxAnchorDoesNotCreateAnEmptyScope()
     local doc = Store.Empty()
-    Store.SetInfoBoxAnchor(doc, 12, 34)
+    doc.infoboxAnchor = { x = 4, y = 5 }
 
-    local reloaded = saveAndReload(doc)
-    local x, y = Store.GetInfoBoxAnchor(reloaded)
-    luaunit.assertEquals({ x, y }, { 12, 34 })
+    luaunit.assertTrue(Store.SaveTree("global", doc))
+
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("global"))
+    luaunit.assertNil(PersistentDB:GetString("watchdog_infobox_anchor"))
 end
 
 --- Per-character Buckets: keyed I/O (#89) --------------------------------------------------
@@ -963,7 +993,7 @@ function TestStore:testUnsetNodeNameIsOmittedFromTheSavedGraph()
 
     local reloaded = saveAndReload(doc)
     luaunit.assertNil(reloaded.entries[1].graph.nodes[1].name)
-    local restored = Store.RestoreAll(reloaded, self.registry)
+    local restored = armSaved(self.registry, reloaded)
     luaunit.assertNil(restored[1].graph.nodes[nodeId].name)
 end
 
@@ -975,7 +1005,7 @@ function TestStore:testRestoreStripsTagsFromNodeNamesAndControlText()
         },
         run = function() end,
     })
-    local restored = Store.RestoreAll({
+    local restored = armSaved(self.registry, {
         version = 2,
         entries = { {
             id = 1,
@@ -994,7 +1024,7 @@ function TestStore:testRestoreStripsTagsFromNodeNamesAndControlText()
                 connections = {},
             },
         } },
-    }, self.registry)
+    })
     luaunit.assertEquals(restored[1].graph.nodes[1].name, "Callout")
     luaunit.assertEquals(restored[1].graph:GetControl(1, "text"), "hello")
 end
@@ -1039,14 +1069,14 @@ function TestStore:testRenamedNodeNameRoundTripsThroughTheAlertGraph()
 
     local reloaded = saveAndReload(doc)
     luaunit.assertEquals(reloaded.entries[1].graph.nodes[1].name, "Enrage callout")
-    local restored = Store.RestoreAll(reloaded, self.registry)
+    local restored = armSaved(self.registry, reloaded)
     luaunit.assertEquals(restored[1].graph.nodes[nodeId].name, "Enrage callout")
 end
 
 function TestStore:testPlaceholderRenameKeepsUnknownNameWithOriginalTypeAndControls()
     local doc = Store.Empty()
     local id = seedAlert(self, doc, "alpha", true)
-    local first = Store.RestoreAll(bucketWithUnknownNode(), self.registry)[1]
+    local first = armSaved(self.registry, bucketWithUnknownNode())[1]
     luaunit.assertTrue(Node.CommitRename(first.graph.nodes[2], "Enrage callout"))
     luaunit.assertTrue(Store.UpdateAlertGraph(doc, id, first.graph, first.layout))
 
@@ -1059,7 +1089,7 @@ function TestStore:testPlaceholderRenameKeepsUnknownNameWithOriginalTypeAndContr
     luaunit.assertEquals(saved.controls.text, "hi")
     luaunit.assertEquals(saved.name, "Enrage callout")
 
-    local second = Store.RestoreAll(reloaded, self.registry)[1]
+    local second = armSaved(self.registry, reloaded)[1]
     luaunit.assertEquals(second.graph.nodes[2].unknown.type, "action.overlay")
     luaunit.assertEquals(second.graph.nodes[2].unknown.controls.text, "hi")
     luaunit.assertEquals(second.graph.nodes[2].unknown.name, "Enrage callout")
@@ -1153,7 +1183,6 @@ end
 function TestStore:testSplitScopeRoundTripsTheTreeAndTheAlertGraph()
     local doc = Store.Empty()
     local id = seedAlert(self, doc, "alpha", true)
-    Store.SetInfoBoxAnchor(doc, 12, 34)
     local entry = Store.FindById(doc, id)
 
     luaunit.assertTrue(Store.SaveAlert("global", entry))
@@ -1168,8 +1197,7 @@ function TestStore:testSplitScopeRoundTripsTheTreeAndTheAlertGraph()
     luaunit.assertEquals(scope.entries[1].enabled, true)
     luaunit.assertNil(scope.entries[1].graph)
     luaunit.assertNil(scope.entries[1].layout)
-    luaunit.assertEquals(scope.infoboxAnchor.x, 12)
-    luaunit.assertEquals(scope.infoboxAnchor.y, 34)
+    luaunit.assertNil(scope.infoboxAnchor)
 
     local alert = decodeToken(PersistentDB:GetString("scope_global_alert_" .. id))
     luaunit.assertEquals(alert.version, 1)
@@ -1177,14 +1205,13 @@ function TestStore:testSplitScopeRoundTripsTheTreeAndTheAlertGraph()
     luaunit.assertEquals(alert.graph.nodes[1].type, "fixture.trigger")
     luaunit.assertEquals(alert.layout, {})
 
-    local loaded = Store.LoadScope("global")
+    WatchdogMigrations.Bind(self.registry)
+    local loaded, _, _, restored = Store.LoadScope("global")
     luaunit.assertEquals(loaded.version, 3)
     luaunit.assertEquals(loaded.entries[1].name, "alpha")
     luaunit.assertEquals(loaded.entries[1].graph.version, 1)
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].type, "fixture.trigger")
-    local x, y = Store.GetInfoBoxAnchor(loaded)
-    luaunit.assertEquals({ x, y }, { 12, 34 })
-    local restored = Store.RestoreAll(loaded, self.registry)
+    luaunit.assertNil(loaded.infoboxAnchor)
     luaunit.assertEquals(#restored, 1)
     luaunit.assertEquals(restored[1].name, "alpha")
 end
@@ -1196,7 +1223,7 @@ function TestStore:testTheSameAlertIdInTwoScopesIsTwoKeys()
     local character = graphWithOneNode(self.registry)
     Store.InsertEntry(playerDoc, Store.NewAlertEntry(id, "character-horn", character, {}, true))
     playerDoc.entries[1].graph.nodes[1].name = "character only"
-    Store.SetInfoBoxAnchor(playerDoc, 9, 9)
+    playerDoc.infoboxAnchor = { x = 9, y = 9 }
     local groupId = Store.MintId(globalDoc)
     Store.InsertEntry(globalDoc, Store.NewGroupEntry(groupId, "folder", true, {}))
     local nestedId = seedAlert(self, globalDoc, "nested", false, groupId)
@@ -1218,6 +1245,7 @@ function TestStore:testTheSameAlertIdInTwoScopesIsTwoKeys()
     luaunit.assertEquals(scope.entries[2].children[1].enabled, false)
     luaunit.assertNil(scope.entries[2].children[1].graph)
     luaunit.assertNil(decodeToken(PersistentDB:GetString("scope_player_42")).infoboxAnchor)
+    luaunit.assertNil(PersistentDB:GetString("watchdog_infobox_anchor"))
 
     local loadedGlobal = Store.LoadScope("global")
     local loadedPlayer = Store.LoadScope("player_42")
@@ -1228,9 +1256,7 @@ function TestStore:testTheSameAlertIdInTwoScopesIsTwoKeys()
     luaunit.assertEquals(loadedPlayer.entries[1].name, "character-horn")
     luaunit.assertEquals(loadedPlayer.entries[1].graph.nodes[1].name, "character only")
     luaunit.assertNil(loadedPlayer.infoboxAnchor)
-    local x, y = Store.GetInfoBoxAnchor(loadedGlobal)
-    luaunit.assertNil(x)
-    luaunit.assertNil(y)
+    luaunit.assertNil(Store.LoadInfoBoxAnchor())
 end
 
 function TestStore:testAScopeRenameLeavesTheAlertKey()
@@ -1326,14 +1352,14 @@ function TestStore:testAMissingOrUnreadableAlertLeavesTheRowUnarmed()
     local orphan = PersistentDB:GetString("scope_global_alert_" .. kept)
     PersistentDB.data["scope_global_alert_999"] = orphan
 
-    local loaded, unread = Store.LoadScope("global")
+    WatchdogMigrations.Bind(self.registry)
+    local loaded, unread, _, restored = Store.LoadScope("global")
     luaunit.assertEquals(#loaded.entries, 3)
     luaunit.assertEquals(loaded.entries[1].name, "kept")
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].type, "fixture.trigger")
     luaunit.assertNil(loaded.entries[2].graph)
     luaunit.assertNil(loaded.entries[3].graph)
     luaunit.assertEquals(unread, { "missing", "bad" })
-    local restored = Store.RestoreAll(loaded, self.registry)
     luaunit.assertEquals(#restored, 1)
     luaunit.assertEquals(restored[1].id, kept)
     luaunit.assertNil(Store.FindById(loaded, 999))
@@ -1388,11 +1414,11 @@ function TestStore:testAnUnknownAlertVersionIsLeftOnDisk()
     local key = "scope_global_alert_" .. id
     PersistentDB:SetString(key, future)
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
     luaunit.assertEquals(loaded.entries[1].name, "alpha")
     luaunit.assertNil(loaded.entries[1].graph)
     luaunit.assertEquals(unread, { "alpha" })
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(#restored, 0)
     luaunit.assertEquals(PersistentDB:GetString(key), future)
 
     loaded.entries[1].graph = doc.entries[1].graph
@@ -1527,7 +1553,7 @@ end
 function TestStore:testStartupMovesALegacyScopeOntoTheNewKeys()
     local doc = Store.Empty()
     local id = seedAlert(self, doc, "Horn", true)
-    Store.SetInfoBoxAnchor(doc, 3, 4)
+    doc.infoboxAnchor = { x = 3, y = 4 }
     luaunit.assertTrue(Store.SaveTo("global", doc))
     local legacy = PersistentDB:GetString("global")
 
@@ -1543,15 +1569,81 @@ function TestStore:testStartupMovesALegacyScopeOntoTheNewKeys()
     luaunit.assertEquals(scope.entries[1].enabled, true)
     luaunit.assertNil(scope.entries[1].graph)
     luaunit.assertNil(scope.entries[1].layout)
-    luaunit.assertEquals(scope.infoboxAnchor, { x = 3, y = 4 })
+    luaunit.assertNil(scope.infoboxAnchor)
+    local x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 3, 4 })
     local alert = decodeToken(PersistentDB:GetString("scope_global_alert_" .. id))
     luaunit.assertEquals(alert.version, 1)
     luaunit.assertEquals(alert.graph.nodes[1].type, "fixture.trigger")
     local loaded = Store.LoadScope("global")
     luaunit.assertEquals(loaded.entries[1].name, "Horn")
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].type, "fixture.trigger")
-    luaunit.assertEquals(loaded.infoboxAnchor.x, 3)
-    luaunit.assertEquals(loaded.infoboxAnchor.y, 4)
+    luaunit.assertNil(loaded.infoboxAnchor)
+    x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 3, 4 })
+end
+
+function TestStore:testMigrationDoesNotOverwriteAnInfoboxAnchorAlreadyStored()
+    luaunit.assertTrue(Store.SaveInfoBoxAnchor(1, 2))
+    local kept = PersistentDB:GetString("watchdog_infobox_anchor")
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    doc.infoboxAnchor = { x = 9, y = 9 }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+
+    luaunit.assertEquals(Store.MigrateListed(), {})
+
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertEquals(PersistentDB:GetString("watchdog_infobox_anchor"), kept)
+    luaunit.assertNil(decodeToken(PersistentDB:GetString("scope_global")).infoboxAnchor)
+    local x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 1, 2 })
+end
+
+function TestStore:testAFailedInfoboxAnchorWriteDoesNotFinishScopeMigration()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    doc.infoboxAnchor = { x = 3, y = 4 }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    local lines = {}
+    log = function(message) lines[#lines + 1] = tostring(message) end
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        if key == "watchdog_infobox_anchor" then return false end
+        return inner(self, key, value)
+    end
+
+    local failures = Store.MigrateListed()
+    log = nil
+
+    luaunit.assertEquals(#failures, 1)
+    luaunit.assertEquals(failures[1].identity, "global")
+    luaunit.assertEquals(failures[1].reason, "failed")
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("watchdog_infobox_anchor"))
+    luaunit.assertNil(PersistentDB:GetString("scope_global_alert_1"))
+    luaunit.assertStrContains(table.concat(lines, "\n"), "infobox")
+end
+
+function TestStore:testAnEmptyLegacyScopeStillCopiesItsInfoboxAnchor()
+    local legacy = LibNodeGraph.Json.Default.encode({
+        version = 2,
+        entries = {},
+        infoboxAnchor = { x = 6, y = 7 },
+    })
+    PersistentDB:SetString("global", legacy)
+
+    luaunit.assertEquals(Store.MigrateListed(), {})
+
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    local scope = decodeToken(PersistentDB:GetString("scope_global"))
+    luaunit.assertEquals(scope.entries, {})
+    luaunit.assertNil(scope.infoboxAnchor)
+    local x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 6, 7 })
 end
 
 function TestStore:testAnEmptyLegacyScopeBecomesAnEmptyNewDocument()
@@ -2329,29 +2421,23 @@ function TestStore:testAnEditWhileTheNewScopeKeyIsAbsentStoresEveryAlert()
     luaunit.assertEquals(again.entries[2].graph.nodes[1].controls.text, "edited")
 end
 
-function TestStore:testMovingTheInfoboxWritesOnlyTheGlobalTree()
+function TestStore:testMovingTheInfoboxWritesOnlyItsAnchorKey()
     local doc = Store.Empty()
     local id = seedAlert(self, doc, "Horn", true)
     luaunit.assertTrue(Store.SaveAlert("global", doc.entries[1]))
     luaunit.assertTrue(Store.SaveScope("global", doc))
+    local scopeBefore = PersistentDB:GetString("scope_global")
     local alertBefore = PersistentDB:GetString("scope_global_alert_" .. id)
-    Store.SetInfoBoxAnchor(doc, 8, 9)
-    local writes = {}
-    local inner = PersistentDB.SetString
-    function PersistentDB:SetString(key, value)
-        writes[key] = (writes[key] or 0) + 1
-        return inner(self, key, value)
-    end
 
-    luaunit.assertTrue(Store.SaveTree("global", doc))
+    luaunit.assertTrue(Store.SaveInfoBoxAnchor(8, 9))
 
-    luaunit.assertEquals(writes.scope_global, 1)
-    luaunit.assertNil(writes["scope_global_alert_" .. id])
+    luaunit.assertEquals(PersistentDB:GetString("scope_global"), scopeBefore)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_" .. id), alertBefore)
     luaunit.assertNil(PersistentDB:GetString("global"))
-    local loaded = Store.LoadScope("global")
-    local x, y = Store.GetInfoBoxAnchor(loaded)
+    local x, y = Store.LoadInfoBoxAnchor()
     luaunit.assertEquals({ x, y }, { 8, 9 })
+    local loaded = Store.LoadScope("global")
+    luaunit.assertNil(loaded.infoboxAnchor)
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].type, "fixture.trigger")
 end
 

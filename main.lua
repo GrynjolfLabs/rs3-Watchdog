@@ -121,6 +121,9 @@ require("src/nodes/actions/toast").Register(registry, runtime)
 require("src/nodes/actions/alert_toggle").Register(registry, runtime)
 require("src/nodes/actions/game_message").Register(registry)
 -- require("src/nodes/actions/shortest_path").Register(registry)
+local WatchdogMigrations = require("src/watchdog_migrations")
+WatchdogMigrations.Register(registry)
+WatchdogMigrations.Bind(registry)
 
 runtime:SetRegistry(registry)
 
@@ -188,12 +191,9 @@ runtime:SetBucketLoader(function(trackingId)
     -- startup list did not see (the list failed, or they were not on disk
     -- yet) moves here. A failure uses the old document and tells the player.
     queueSaveFailure(Store.MigrateScope(key))
-    local playerDoc, unread, problem = Store.LoadScope(key)
+    local playerDoc, unread, problem, restoredChar = Store.LoadScope(key)
     queueLoadNotice(unread, problem)
     presentLoadNotices()
-    local restoredChar = {}
-    local ok, r = pcall(function() return Store.RestoreAll(playerDoc, registry) end)
-    if ok and r ~= nil then restoredChar = r end
     for _, alert in ipairs(restoredChar) do
         alert.entry = Store.FindById(playerDoc, alert.id)
     end
@@ -213,18 +213,8 @@ end
 -- queued here and shown when the shell opens. The legacy value is not written.
 queueSaveFailure(Presets.Migrate())
 
-local document, globalUnread, globalProblem = Store.LoadScope("global")
+local document, globalUnread, globalProblem, restored = Store.LoadScope("global")
 queueLoadNotice(globalUnread, globalProblem)
-
-local restored = {}
-do
-    local ok, all = pcall(function() return Store.RestoreAll(document, registry) end)
-    if ok and all ~= nil then
-        restored = all
-    elseif log ~= nil then
-        log("Watchdog: RestoreAll failed - " .. tostring(all))
-    end
-end
 
 for _, alert in ipairs(restored) do
     local entry = Store.FindById(document, alert.id)
@@ -265,18 +255,18 @@ runtime:SetEnabledResolver(function(id, bucketKey)
 end)
 
 do
-    local ax, ay = Store.GetInfoBoxAnchor(document)
-    if ax ~= nil and ay ~= nil then
+    local ax, ay = Store.LoadInfoBoxAnchor()
+    -- The legacy document still holds the point until migration writes the plain key.
+    if ax == nil and type(document.infoboxAnchor) == "table" then
+        ax, ay = document.infoboxAnchor.x, document.infoboxAnchor.y
+    end
+    if type(ax) == "number" and type(ay) == "number" then
         runtime.infobox:SetAnchor(ax, ay)
     end
 end
 runtime.infobox:SetPersistence({
     SaveAnchor = function(x, y)
-        Store.SetInfoBoxAnchor(document, x, y)
-        local ok, reason = Store.SaveTree("global", document)
-        if ok ~= true and reportFailedSave ~= nil then
-            reportFailedSave(reason)
-        end
+        Store.SaveInfoBoxAnchor(x, y)
     end,
 })
 

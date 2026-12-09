@@ -6,9 +6,9 @@
 local ControlKinds = require("src/ui/control_kinds")
 local Util = require("src/util")
 local Text = require("src/text")
-local DropDismissOn = require("src/drop_dismiss_on")
-local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
+local WatchdogMigrations = require("src/watchdog_migrations")
 local Compress = require("src/compress")
+local DocIntegers = require("src/doc_integers")
 
 local Presets = {}
 
@@ -25,8 +25,8 @@ local MARKABLE_WIDGET = {
 local DB_KEY = "presets"
 local DOC_VERSION = 1
 local INDEX_KEY = "scope_presets"
-local INDEX_VERSION = 2
-local PAYLOAD_VERSION = 1
+local INDEX_VERSION = DocIntegers.index
+local PAYLOAD_VERSION = DocIntegers.snapshot
 -- PersistentDB leaves the previous bytes when the stored token is longer than this.
 local TOKEN_CAP = 131070
 local onSaveFailed
@@ -138,9 +138,10 @@ end
 
 -- Legacy `presets` is one version-1 document. A missing key is an empty library.
 -- Unreadable JSON, or any version other than 1, is reported and left on disk.
+---@param dropRefused boolean|nil
 ---@return Watchdog.PresetDoc|nil doc
 ---@return string|nil err
-local function loadLegacy()
+local function loadLegacy(dropRefused)
     local got, text, getErr = readString(DB_KEY)
     if not got then
         report("presets document unreadable, left on disk - " .. tostring(getErr))
@@ -167,24 +168,56 @@ local function loadLegacy()
         if type(preset) == "table" and type(preset.name) == "string" then
             preset.name = strippedName(preset.name)
         end
-        -- Same raw document Instantiate reads. It does not migrate a second time.
+        -- Same raw document Instantiate reads. Deserialize records 2 here
+        -- when it accepts the table, so a later copy does not run the steps again.
         if type(preset) == "table" and type(preset.graph) == "table" then
-            preset.layout = DropDismissOn.Apply(preset.graph, preset.layout)
-            RewriteEntitySpawn.Apply(preset.graph, preset.variables)
+            local registry = WatchdogMigrations.Bound()
+            if registry ~= nil and LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil then
+                local variablesBefore = Util.Clone(preset.variables)
+                local live = WatchdogMigrations.TryDeserialize(preset.graph, registry, {
+                    onUnknown = "placeholder",
+                    layout = preset.layout,
+                    context = { variables = preset.variables },
+                })
+                if live == nil then
+                    preset.variables = variablesBefore
+                    if dropRefused ~= false then
+                        preset.graph = nil
+                        preset.layout = nil
+                    end
+                end
+            end
         end
     end
     return doc, nil
 end
 
+-- The index stamp runs before the row loop. putPayload writes a changed
+-- graph after Deserialize. A refusal does not stamp a lower snapshot.
+local putPayload, putIndex, putToken
+
 ---@param text string
 ---@return Watchdog.PresetDoc doc
 local function loadIndex(text)
     local index = decodeToken(text)
-    if index == nil or index.version ~= INDEX_VERSION or type(index.presets) ~= "table" then
+    if index == nil or type(index.presets) ~= "table" then
         blockIndex("presets document unreadable, left on disk")
         return Presets.Empty()
     end
+    local relation = DocIntegers.classify(index.version, INDEX_VERSION)
+    if relation == "above" or relation == "missing" then
+        blockIndex("presets document unreadable, left on disk")
+        return Presets.Empty()
+    end
+    -- Write the stored rows back unchanged. Stripping a name only
+    -- changes the copy the session uses.
+    if relation == "below" then
+        index.version = INDEX_VERSION
+        putToken(INDEX_KEY, index)
+    end
     local doc = Presets.Empty()
+    local graphOnly = {}
+    local withMarks = {}
     for _, row in ipairs(index.presets) do
         if type(row) == "table" and type(row.id) == "number" then
             local preset = {
@@ -197,15 +230,133 @@ local function loadIndex(text)
             local got, payloadText = readString(payloadKey(row.id))
             local payload = got and decodeToken(payloadText) or nil
             -- A payload this build does not understand stays on disk. The index
-            -- row stays so a later list edit does not drop it.
-            if payload ~= nil and payload.version == PAYLOAD_VERSION and type(payload.graph) == "table" then
-                preset.graph = payload.graph
-                preset.layout = DropDismissOn.Apply(payload.graph, payload.layout)
-                -- variables live on the index row; the graph lives in the payload.
-                RewriteEntitySpawn.Apply(payload.graph, preset.variables)
+            -- row stays so a later list edit does not drop it. A lower integer
+            -- is saved as current only when Deserialize keeps the graph.
+            if payload ~= nil then
+                local payloadRelation = DocIntegers.classify(payload.version, PAYLOAD_VERSION)
+                local registry = WatchdogMigrations.Bound()
+                local stamp = payloadRelation == "below"
+                if (payloadRelation == "current" or payloadRelation == "below")
+                    and type(payload.graph) == "table" then
+                    preset.graph = payload.graph
+                    preset.layout = payload.layout
+                    if registry ~= nil and LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil then
+                        local variablesBefore = Util.Clone(preset.variables)
+                        local layoutBefore = Util.Clone(preset.layout)
+                        local live, changed = WatchdogMigrations.TryDeserialize(preset.graph, registry, {
+                            onUnknown = "placeholder",
+                            layout = preset.layout,
+                            context = { variables = preset.variables },
+                        })
+                        if live == nil then
+                            preset.graph = nil
+                            preset.layout = layoutBefore
+                            preset.variables = variablesBefore
+                            stamp = false
+                        elseif changed then
+                            local item = {
+                                preset = preset,
+                                variablesBefore = variablesBefore,
+                                layoutBefore = layoutBefore,
+                            }
+                            if Util.Same(preset.variables, variablesBefore) then
+                                graphOnly[#graphOnly + 1] = item
+                            else
+                                withMarks[#withMarks + 1] = item
+                            end
+                            -- putPayload writes the current integer with the new graph.
+                            stamp = false
+                        end
+                    end
+                end
+                if stamp then
+                    payload.version = PAYLOAD_VERSION
+                    if not putToken(payloadKey(row.id), payload) and preset.graph ~= nil then
+                        preset.graph = nil
+                        preset.layout = {}
+                    end
+                end
             end
             doc.presets[#doc.presets + 1] = preset
         end
+    end
+    local function dropPayload(item)
+        item.preset.graph = nil
+        item.preset.layout = item.layoutBefore
+    end
+
+    -- Marks live on the index. Write that before the payloads when a mark
+    -- changed, so a failed index write leaves the previous payload bytes.
+    local indexBefore
+    if #withMarks > 0 then
+        local _, previous = readString(INDEX_KEY)
+        indexBefore = previous
+        local ok = putIndex(doc)
+        if not ok then
+            for _, item in ipairs(withMarks) do
+                dropPayload(item)
+                item.preset.variables = item.variablesBefore
+            end
+            withMarks = {}
+            indexBefore = nil
+        end
+    end
+    local function storeChangedPayload(item)
+        local ok = putPayload(item.preset)
+        if not ok then dropPayload(item) end
+        return ok
+    end
+    for _, item in ipairs(graphOnly) do
+        storeChangedPayload(item)
+    end
+    local writtenPayloads = {}
+    local payloadFailed = false
+    for _, item in ipairs(withMarks) do
+        local key = payloadKey(item.preset.id)
+        local _, previous = readString(key)
+        if storeChangedPayload(item) then
+            writtenPayloads[#writtenPayloads + 1] = { key = key, text = previous }
+        else
+            payloadFailed = true
+            break
+        end
+    end
+    -- A graph already at the current level is not walked again, so the old
+    -- marks must not sit next to it.
+    local function rollbackFailedPayload()
+        local function writeBack(key, text)
+            local ok, stored = pcall(function()
+                return PersistentDB:SetString(key, text)
+            end)
+            return ok and stored == true
+        end
+        if not writeBack(INDEX_KEY, indexBefore) then return end
+        local restoredKeys = {}
+        local allPayloadsRestored = true
+        for _, saved in ipairs(writtenPayloads) do
+            if type(saved.text) == "string" and writeBack(saved.key, saved.text) then
+                restoredKeys[saved.key] = true
+            else
+                allPayloadsRestored = false
+            end
+        end
+        if allPayloadsRestored then
+            for _, item in ipairs(withMarks) do
+                item.preset.variables = item.variablesBefore
+                dropPayload(item)
+            end
+            return
+        end
+        putIndex(doc)
+        for _, item in ipairs(withMarks) do
+            local key = payloadKey(item.preset.id)
+            if restoredKeys[key] and item.preset.graph ~= nil and not putPayload(item.preset) then
+                dropPayload(item)
+            end
+        end
+    end
+    if payloadFailed and type(indexBefore) == "string" and PersistentDB ~= nil then
+        rollbackFailedPayload()
     end
     return doc
 end
@@ -294,7 +445,7 @@ end
 ---@param payload table
 ---@return boolean
 ---@return "size"|"failed"|nil reason
-local function putToken(key, payload)
+function putToken(key, payload)
     if PersistentDB == nil then return false, "failed" end
     bindDb()
     local token, reason = encodeToken(payload)
@@ -314,7 +465,7 @@ end
 ---@param preset Watchdog.Preset
 ---@return boolean
 ---@return "size"|"failed"|nil reason
-local function putPayload(preset)
+function putPayload(preset)
     return putToken(payloadKey(preset.id), {
         version = PAYLOAD_VERSION,
         graph = preset.graph,
@@ -325,7 +476,7 @@ end
 ---@param doc Watchdog.PresetDoc
 ---@return boolean
 ---@return "size"|"failed"|nil reason
-local function putIndex(doc)
+function putIndex(doc)
     local rows = {}
     for i, preset in ipairs(doc.presets or {}) do
         rows[i] = {
@@ -438,7 +589,7 @@ function Presets.Migrate()
     if not legacyGot or type(legacy) ~= "string" or legacy == "" then
         return nil
     end
-    local doc = loadLegacy()
+    local doc = loadLegacy(false)
     if doc == nil then
         report("could not migrate presets")
         return { reason = "failed" }

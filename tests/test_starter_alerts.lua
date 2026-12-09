@@ -75,6 +75,7 @@ function TestStarterAlerts:setUp()
 end
 
 function TestStarterAlerts:tearDown()
+    require("src/watchdog_migrations").Bind(nil)
     require("src/nodes/triggers/resource").SetReader(nil)
     audio = nil
     if Watchdog and Watchdog.Stop then Watchdog.Stop() end

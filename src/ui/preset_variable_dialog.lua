@@ -11,6 +11,7 @@ local SoundEffect = require("src/ui/controls/sound_effect")
 local SoundEffectValue = require("src/sound_effect_value")
 local PresetForm = require("src/ui/preset_form")
 local Text = require("src/text")
+local WatchdogMigrations = require("src/watchdog_migrations")
 
 local PresetVariableDialog = {}
 
@@ -243,11 +244,12 @@ function PresetVariableDialog.mountVariables(parent, opts)
     local variables = preset.variables or {}
     local graph
     if LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil and opts.registry ~= nil then
-        local ok, decoded = pcall(function()
-            return LibNodeGraph.Deserialize(preset.graph, opts.registry, { onUnknown = "placeholder" })
-        end)
-        if ok then
-            graph = decoded
+        graph = WatchdogMigrations.TryDeserialize(preset.graph, opts.registry, {
+            onUnknown = "placeholder",
+            layout = preset.layout,
+            context = { variables = preset.variables },
+        })
+        if graph ~= nil then
             Text.StripGraphText(graph)
         end
     end

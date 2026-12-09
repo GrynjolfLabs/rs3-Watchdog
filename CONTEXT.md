@@ -451,9 +451,8 @@ an Alert fires iff its own `enabled` AND every ancestor Group's `enabled` are tr
 _Avoid_: Folder, category, section; "group" as a verb (that is bulk New-group, #82)
 
 **Bucket**:
-The per-Scope `PersistentDB` key holding one Scope's tree. Callers pass `global` or `player_<tracking id>`. The stored tree key is `scope_global` or `scope_player_<tracking id>`, version 3, without graphs. Each Alert's graph and Layout are their own key. Legacy `global` and numeric `player_<digits>` values stay on disk and are not written again. The `global` tree also holds
-`infoboxAnchor` (the former `current` pointer is no longer persisted — see Level, #80). Keys carry
-**no `watchdog_` prefix** — `PersistentDB` is already plugin-scoped (#81). Scope is not
+The per-Scope `PersistentDB` key holding one Scope's tree. Callers pass `global` or `player_<tracking id>`. The stored tree key is `scope_global` or `scope_player_<tracking id>`, version 3, without graphs. Each Alert's graph and Layout are their own key. Legacy `global` and numeric `player_<digits>` values stay on disk and are not written again. Scope keys carry
+**no `watchdog_` prefix** — `PersistentDB` is already plugin-scoped (#81). The InfoBox strip position is the plain string `watchdog_infobox_anchor`, beside the toast anchor, and is not a field of a Scope. Scope is not
 a per-Entry field: changing an Entry's Scope moves its subtree across keys (#75, #77, #81).
 Buckets stored under a display name are not read.
 _Avoid_: Store slot, namespace, table; "partition" (that names the concept — see Scope)

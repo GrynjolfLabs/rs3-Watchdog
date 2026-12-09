@@ -583,6 +583,92 @@ function TestNewAlertDialog:testVariablePresetDoesNotCreateUntilAnswersExist()
     luaunit.assertEquals(self.windows[2].title, "Callout")
 end
 
+function TestNewAlertDialog:testAFuturePackPresetDoesNotOpenTheVariableDialog()
+    local WatchdogMigrations = require("src/watchdog_migrations")
+    WatchdogMigrations.Register(self.registry)
+    self.packs:RegisterDataPack("Voice", {
+        alertPresets = {
+            {
+                authorId = "later",
+                name = "Later",
+                graph = {
+                    version = 1,
+                    migrations = { Watchdog = 3 },
+                    nodes = {
+                        { id = 1, type = "fixture.hold", controls = { hold = 4 } },
+                    },
+                    connections = {},
+                },
+                variables = { { nodeId = 1, pinName = "hold" } },
+            },
+        },
+    })
+    local calls = 0
+    PresetDialogs.mountNewAlert(self.parent, {
+        registry = self.registry,
+        onFromAlertPreset = function()
+            calls = calls + 1
+            return { kind = "open", scopeKey = "global", alertId = 1 }, 1, nil
+        end,
+    })
+    self:row("Later").action()
+    luaunit.assertEquals(calls, 0)
+    luaunit.assertEquals(#self.windows, 1)
+    local found = false
+    for _, widget in ipairs(live(self.rowTexts)) do
+        if widget.content == "Could not copy the preset graph." then found = true end
+    end
+    luaunit.assertTrue(found)
+end
+
+function TestNewAlertDialog:testARemovedSpawnMarkCreatesWithoutTheVariableDialog()
+    local WatchdogMigrations = require("src/watchdog_migrations")
+    WatchdogMigrations.Register(self.registry)
+    self.registry:RegisterNodeType("trigger.npc_spawn", {
+        category = "trigger",
+        pins = {
+            { name = "nameMatch", kind = "data", direction = "in", dataType = "matcher" },
+            { name = "Spawned", kind = "exec", direction = "out" },
+        },
+        run = function() end,
+    })
+    self.packs:RegisterDataPack("Voice", {
+        alertPresets = {
+            {
+                authorId = "spawn",
+                name = "Spawn",
+                graph = {
+                    version = 1,
+                    nodes = {
+                        {
+                            id = 4,
+                            type = "trigger.entity_spawn",
+                            controls = { kind = "npc", mineOnly = true },
+                        },
+                    },
+                    connections = {},
+                },
+                variables = { { nodeId = 4, pinName = "mineOnly" } },
+            },
+        },
+    })
+    local calls = 0
+    local answers
+    PresetDialogs.mountNewAlert(self.parent, {
+        registry = self.registry,
+        onFromAlertPreset = function(_, given)
+            calls = calls + 1
+            answers = given
+            return { kind = "open", scopeKey = "global", alertId = 2 }, 2, nil
+        end,
+    })
+    self:row("Spawn").action()
+    luaunit.assertEquals(calls, 1)
+    luaunit.assertNil(answers)
+    luaunit.assertEquals(#self.windows, 1)
+    luaunit.assertEquals(self.windows[1].destroyed, true)
+end
+
 function TestNewAlertDialog:testPresetWithAGameMessageNodeWarnsWhenChatPermissionIsOff()
     setChatPermission(false)
     self.registry:RegisterNodeType("trigger.game_message", {

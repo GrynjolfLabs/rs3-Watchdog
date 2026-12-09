@@ -1,6 +1,6 @@
 -- store.lua - PersistentDB Buckets and the Entry tree (LibNodeGraph never touches persistentdb).
 --
--- One Bucket per scope: `{ version, entries, infoboxAnchor }` under an un-prefixed key
+-- One Bucket per scope: `{ version, entries }` under an un-prefixed key
 -- (`global` or `player_<tracking id>` - PersistentDB is already plugin-scoped).
 --
 -- A scope that has moved keeps the tree at `scope_global` or `scope_player_<tracking id>`
@@ -16,9 +16,9 @@
 
 local Util = require("src/util")
 local Text = require("src/text")
-local DropDismissOn = require("src/drop_dismiss_on")
-local RewriteEntitySpawn = require("src/rewrite_entity_spawn")
+local WatchdogMigrations = require("src/watchdog_migrations")
 local Compress = require("src/compress")
+local DocIntegers = require("src/doc_integers")
 
 local Store = {}
 
@@ -46,7 +46,6 @@ end
 ---@class Watchdog.Bucket
 ---@field version integer                          # schema version (DOC_VERSION), for migrations
 ---@field entries Watchdog.Entry[]                 # root-level entries, in order
----@field infoboxAnchor Watchdog.Point|nil         # shared InfoBox strip; nil until moved
 
 ---@class Watchdog.RestoredAlert
 ---@field id integer
@@ -110,7 +109,7 @@ end
 
 ---@return Watchdog.Bucket
 function Store.Empty()
-    return { version = DOC_VERSION, entries = {}, infoboxAnchor = nil }
+    return { version = DOC_VERSION, entries = {} }
 end
 
 --- Entry-tree helpers (id-keyed) ----------------------------------------------------------
@@ -492,61 +491,145 @@ function Store.UpdateAlertGraph(doc, id, graph, layout)
     return true
 end
 
---- Restore --------------------------------------------------------------------------------
+--- InfoBox strip position -----------------------------------------------------------------
+-- Its own plain JSON string, like the toast anchor. The legacy `global`
+-- document is the last scope that stores it. The migration onto `scope_global`
+-- copies the point here and does not write the field onto the new scope.
 
--- Every alert leaf. Unknown node types load as placeholders; pcall skips a corrupt graph.
----@param doc Watchdog.Bucket
----@param registry LibNodeGraph.Registry
----@return Watchdog.RestoredAlert[]  # one live alert per restorable leaf, in tree order
-function Store.RestoreAll(doc, registry)
-    local restored = {}
-    for _, entry in ipairs(Store.Leaves(doc)) do
-        local ok, graph = pcall(function()
-            return LibNodeGraph.Deserialize(entry.graph, registry, { onUnknown = "placeholder" })
-        end)
-        if ok and graph ~= nil then
-            Text.StripGraphText(graph)
-            restored[#restored + 1] = {
-                id = entry.id,
-                name = entry.name,
-                graph = graph,
-                layout = layoutFromArray(entry.layout),
-                enabled = normalizeEnabled(entry.enabled),
-            }
-        elseif log ~= nil then
-            log("Watchdog: skipping unrestorable alert '" .. tostring(entry.name) .. "' - " .. tostring(graph))
-        end
+local INFOBOX_ANCHOR_KEY = "watchdog_infobox_anchor"
+
+---@param value any
+---@return Watchdog.Point|nil
+local function anchorPoint(value)
+    if type(value) ~= "table" or type(value.x) ~= "number" or type(value.y) ~= "number" then
+        return nil
     end
-    return restored
+    return { x = value.x, y = value.y }
 end
 
---- InfoBox Area anchor --------------------------------------------------------------------
--- Strip position is bucket-level, not per-entry.
-
----@param doc Watchdog.Bucket
----@param x number
----@param y number
-function Store.SetInfoBoxAnchor(doc, x, y)
-    doc.infoboxAnchor = { x = x, y = y }
-end
-
----@param doc Watchdog.Bucket
 ---@return number|nil x
 ---@return number|nil y
-function Store.GetInfoBoxAnchor(doc)
-    local a = doc.infoboxAnchor
-    if a == nil then return nil, nil end
-    return a.x, a.y
+function Store.LoadInfoBoxAnchor()
+    if PersistentDB == nil then return nil, nil end
+    local c = codec()
+    if c == nil then return nil, nil end
+    local text
+    local got = pcall(function() text = PersistentDB:GetString(INFOBOX_ANCHOR_KEY) end)
+    if not got or type(text) ~= "string" or text == "" then return nil, nil end
+    local ok, pos = pcall(function() return c.decode(text) end)
+    local point = ok and anchorPoint(pos) or nil
+    if point == nil then return nil, nil end
+    return point.x, point.y
 end
 
--- Dismiss On and a fixed Entity Spawn kind are read here, on the saved
--- document, before RestoreAll deserializes. A missing Sticky is still missing
--- at this point; AddNode would fill it false, and it would drop a control
--- whose pin is gone.
+---@param x number
+---@param y number
+---@return boolean
+function Store.SaveInfoBoxAnchor(x, y)
+    if type(x) ~= "number" or type(y) ~= "number" then return false end
+    if PersistentDB == nil then return false end
+    local c = codec()
+    if c == nil then return false end
+    local ok, text = pcall(function() return c.encode({ x = x, y = y }) end)
+    if not ok or text == nil then return false end
+    local setOk, stored = pcall(function()
+        return PersistentDB:SetString(INFOBOX_ANCHOR_KEY, text)
+    end)
+    if not setOk or stored ~= true then
+        if log ~= nil then
+            log("Watchdog: infobox anchor could not be saved - " .. tostring(stored))
+        end
+        return false
+    end
+    return true
+end
+
+-- Called while `scope_global` is still absent. A point already on the plain
+-- key wins. A failed write leaves the legacy field in place and reports
+-- failure, so the new scope key stays absent and the next startup tries again.
+---@param doc Watchdog.Bucket
+---@return boolean
+local function moveInfoboxAnchor(doc)
+    local point = anchorPoint(doc.infoboxAnchor)
+    if point == nil then return true end
+    local x = Store.LoadInfoBoxAnchor()
+    if x == nil and not Store.SaveInfoBoxAnchor(point.x, point.y) then
+        return false
+    end
+    doc.infoboxAnchor = nil
+    return true
+end
+
+-- Dismiss On and a fixed Entity Spawn kind run inside Deserialize, on the
+-- saved document. A data load writes the alert key only when that table
+-- changed. When identity is set, a nil graph is dropped so that alert does
+-- not fire, and a kept live graph is appended for arming. The previous
+-- bytes stay. A throw is that same nil graph. When identity is nil this
+-- does not save or arm. That path is the legacy bucket. The startup copy
+-- saves the new alert keys.
+--
+-- A snapshot integer below current is recorded in pendingSnapshotStamp.
+-- It is written as current only when Deserialize keeps the graph. A refusal
+-- leaves the previous bytes, including that integer.
+local pendingSnapshotStamp = setmetatable({}, { __mode = "k" })
+local writeToken
 ---@param entries Watchdog.Entry[]|nil
-local function migrateSavedGraphs(entries)
-    DropDismissOn.ApplyEntries(entries)
-    RewriteEntitySpawn.ApplyEntries(entries)
+---@param identity string|nil
+---@param restored Watchdog.RestoredAlert[]|nil
+local function migrateSavedGraphs(entries, identity, restored)
+    local registry = WatchdogMigrations.Bound()
+    if registry == nil then return end
+    local function migrateEntries(list)
+        for _, entry in ipairs(list or {}) do
+            if type(entry) == "table" then
+                if entry.kind == "alert" and type(entry.graph) == "table" then
+                    local pending = pendingSnapshotStamp[entry]
+                    pendingSnapshotStamp[entry] = nil
+                    local ran = LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil
+                    local live, changed, err
+                    if ran then
+                        live, changed, err = WatchdogMigrations.TryDeserialize(entry.graph, registry, {
+                            onUnknown = "placeholder",
+                            layout = entry.layout,
+                        })
+                    end
+                    if ran and live == nil and identity ~= nil then
+                        entry.graph = nil
+                        entry.layout = nil
+                        if log ~= nil then
+                            log("Watchdog: skipping unrestorable alert '" .. tostring(entry.name) .. "' - " .. tostring(err))
+                        end
+                    elseif ran and changed and identity ~= nil then
+                        local ok = Store.SaveAlert(identity, entry)
+                        if not ok then
+                            entry.graph = nil
+                            entry.layout = nil
+                        end
+                    elseif pending ~= nil and identity ~= nil then
+                        pending.payload.version = DocIntegers.snapshot
+                        if not writeToken(pending.key, pending.payload) then
+                            entry.graph = nil
+                            entry.layout = nil
+                        end
+                    end
+                    if restored ~= nil and identity ~= nil and live ~= nil and type(entry.graph) == "table" then
+                        Text.StripGraphText(live)
+                        restored[#restored + 1] = {
+                            id = entry.id,
+                            name = entry.name,
+                            graph = live,
+                            layout = layoutFromArray(entry.layout),
+                            enabled = normalizeEnabled(entry.enabled),
+                        }
+                    end
+                end
+                if entry.children ~= nil then
+                    migrateEntries(entry.children)
+                end
+            end
+        end
+    end
+    migrateEntries(entries)
 end
 
 -- A tag-only name would draw a blank row.
@@ -638,8 +721,8 @@ end
 -- Document versions sit inside the JSON, after WD1 is removed. The scope tree is
 -- version 3. An alert key is version 1 and the graph keeps the version Serialize wrote.
 
-local SCOPE_DOC_VERSION = 3
-local ALERT_DOC_VERSION = 1
+local SCOPE_DOC_VERSION = DocIntegers.scope
+local ALERT_DOC_VERSION = DocIntegers.snapshot
 
 -- PersistentDB leaves the previous bytes when the value is longer than this.
 -- The cap is the stored WD1 token, not the JSON. Refuse before SetString so
@@ -730,7 +813,7 @@ end
 ---@param storageKey string
 ---@param payload table
 ---@return boolean
-local function writeToken(storageKey, payload)
+function writeToken(storageKey, payload)
     if PersistentDB == nil then return false end
     local c = codec()
     if c == nil then
@@ -763,6 +846,7 @@ end
 ---@param identity string
 ---@param entries Watchdog.Entry[]|nil
 local function attachAlertGraphs(identity, entries)
+    local registry = WatchdogMigrations.Bound()
     for _, entry in ipairs(entries or {}) do
         if type(entry) == "table" and entry.kind == "alert" then
             -- A version-3 row that still carries a graph is ignored. The alert key wins.
@@ -775,12 +859,32 @@ local function attachAlertGraphs(identity, entries)
                 got = pcall(function() text = PersistentDB:GetString(key) end)
             end
             local payload = got and decodeToken(text) or nil
-            if payload ~= nil and payload.version == ALERT_DOC_VERSION and type(payload.graph) == "table" then
-                entry.graph = payload.graph
-                entry.layout = payload.layout
+            if payload ~= nil then
+                local relation = DocIntegers.classify(payload.version, ALERT_DOC_VERSION)
+                -- No graph, or no registry bound: a lower integer can be saved now.
+                -- A graph waits for Deserialize, which may refuse it.
+                if relation == "below" and key ~= nil
+                    and (registry == nil or type(payload.graph) ~= "table") then
+                    payload.version = ALERT_DOC_VERSION
+                    if writeToken(key, payload) then
+                        relation = "current"
+                    end
+                end
+                -- Deserialize stamps a lower integer only after it keeps the
+                -- graph. Attaching first lets that call see the saved table.
+                if (relation == "current" or (relation == "below" and registry ~= nil))
+                    and type(payload.graph) == "table" then
+                    entry.graph = payload.graph
+                    entry.layout = payload.layout
+                    if relation == "below" and key ~= nil then
+                        pendingSnapshotStamp[entry] = { key = key, payload = payload }
+                    end
+                elseif key ~= nil then
+                    blockKey(key)
+                end
             elseif key ~= nil and (not got or (type(text) == "string" and text ~= "")) then
-                -- Missing is not frozen: a later save may create the key.
-                -- Bytes that are present but not a version-1 alert stay.
+                -- An absent key is not frozen: a later save may create it.
+                -- Bytes that are present but not a current snapshot stay.
                 blockKey(key)
             end
         elseif type(entry) == "table" and entry.children ~= nil then
@@ -862,10 +966,6 @@ function Store.SaveScope(identity, doc)
         version = SCOPE_DOC_VERSION,
         entries = entries,
     }
-    -- The infobox anchor lives on the global tree only.
-    if identity == "global" and type(doc.infoboxAnchor) == "table" then
-        payload.infoboxAnchor = { x = doc.infoboxAnchor.x, y = doc.infoboxAnchor.y }
-    end
     return writeToken(key, payload)
 end
 
@@ -986,30 +1086,68 @@ end
 ---@return Watchdog.Bucket doc
 ---@return string[]|nil unreadNames
 ---@return "unreadable"|nil problem
+---@return Watchdog.RestoredAlert[] restored  # live graphs from this load, in tree order
 function Store.LoadScope(identity)
-    if PersistentDB == nil then return Store.Empty() end
+    if PersistentDB == nil then return Store.Empty(), nil, nil, {} end
     local key = scopeStorageKey(identity)
-    if key == nil then return Store.Empty() end
+    if key == nil then return Store.Empty(), nil, nil, {} end
     local text
     local got = pcall(function() text = PersistentDB:GetString(key) end)
     if not got then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable"
+        return Store.Empty(), nil, "unreadable", {}
     end
     if type(text) ~= "string" or text == "" then
         if legacyIdentity(identity) then
-            return Store.LoadKey(identity)
+            local doc = Store.LoadKey(identity)
+            -- LoadKey already ran Deserialize. Drop the graphs it left in
+            -- memory. The startup copy did not save the split keys, so the
+            -- next launch will not arm them. These graphs would fire if they stayed.
+            if WatchdogMigrations.Bound() ~= nil then
+                local unread = {}
+                local function disarm(entries)
+                    for _, entry in ipairs(entries or {}) do
+                        if type(entry) == "table" then
+                            if entry.kind == "alert" and type(entry.graph) == "table" then
+                                unread[#unread + 1] = entry.name or "Alert"
+                                entry.graph = nil
+                                entry.layout = nil
+                            end
+                            if entry.children ~= nil then
+                                disarm(entry.children)
+                            end
+                        end
+                    end
+                end
+                disarm(doc.entries)
+                if #unread > 0 then
+                    return doc, unread, nil, {}
+                end
+            end
+            return doc, nil, nil, {}
         end
-        return Store.Empty()
+        return Store.Empty(), nil, nil, {}
     end
     local payload = decodeToken(text)
-    if payload == nil or payload.version ~= SCOPE_DOC_VERSION or type(payload.entries) ~= "table" then
+    if payload == nil or type(payload.entries) ~= "table" then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable"
+        return Store.Empty(), nil, "unreadable", {}
+    end
+    local relation = DocIntegers.classify(payload.version, SCOPE_DOC_VERSION)
+    if relation == "above" or relation == "missing" then
+        blockKey(key)
+        return Store.Empty(), nil, "unreadable", {}
+    end
+    -- Stamp before attach clears graphs on the same tables. The write is the
+    -- integer only. Entries are already the ones that were on disk.
+    if relation == "below" then
+        payload.version = SCOPE_DOC_VERSION
+        writeToken(key, payload)
     end
     attachAlertGraphs(identity, payload.entries)
     stripEntryNames(payload.entries)
-    migrateSavedGraphs(payload.entries)
+    local restored = {}
+    migrateSavedGraphs(payload.entries, identity, restored)
     local unread = {}
     local function collectUnread(entries)
         for _, entry in ipairs(entries or {}) do
@@ -1021,7 +1159,9 @@ function Store.LoadScope(identity)
         end
     end
     collectUnread(payload.entries)
-    return payload, unread
+    -- Not part of this document. The legacy migration is what copies it.
+    payload.infoboxAnchor = nil
+    return payload, unread, nil, restored
 end
 
 -- The new key is absent, so this scope still lives on the legacy document.
@@ -1069,8 +1209,9 @@ local function migrateIdentity(identity)
 end
 
 -- A non-empty legacy value that does not decode must not gain a new key.
--- An empty in-memory tree with no legacy document and no anchor is not a
--- save: writing one would make the next startup skip migration.
+-- An empty in-memory tree with no legacy document is not a save: writing one
+-- would make the next startup skip migration. The infobox position has its
+-- own key, so it is not a reason to create the scope.
 ---@param identity string
 ---@param doc Watchdog.Bucket
 ---@return boolean blocked
@@ -1083,9 +1224,8 @@ local function emptyWriteGuard(identity, doc)
     local got = pcall(function() text = PersistentDB:GetString(identity) end)
     if not got then return true, false end
     if type(text) ~= "string" or text == "" then
-        local anchor = type(doc.infoboxAnchor) == "table"
         local hasEntries = type(doc.entries) == "table" and #doc.entries > 0
-        return false, not anchor and not hasEntries
+        return false, not hasEntries
     end
     local c = codec()
     local decodedOk, decoded = false, nil
@@ -1114,6 +1254,11 @@ function Store.PersistScope(identity, doc)
     local blocked, inventing = emptyWriteGuard(identity, doc)
     if blocked then return false, "failed" end
     if inventing then return true end
+    if identity == "global" and newScopeAbsent(identity) then
+        if not moveInfoboxAnchor(doc) then
+            return false, "failed"
+        end
+    end
     for _, entry in ipairs(Store.Leaves(doc)) do
         local ok, reason = Store.SaveAlert(identity, entry)
         if not ok then
