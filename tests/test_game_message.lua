@@ -57,22 +57,23 @@ end
 -- --- Chat Type Group filtering ----------------------------------------------------------
 
 function TestGameMessage:testGroupFiltersToItsOwnIds()
-    self:addWired({ type = "examine" })
-    self:push("A bar of iron.", 28) -- an examine id
+    self:addWired({ type = "npc" })
+    self:push("You have a new task.", 116) -- NPC Dialogue
     luaunit.assertEquals(#self.log, 1)
 end
 
 function TestGameMessage:testGroupRejectsIdsOutsideIt()
-    self:addWired({ type = "examine" })
-    self:push("Welcome to RuneScape.", 0) -- Game, not Examine
+    self:addWired({ type = "npc" })
+    self:push("Welcome to RuneScape.", 0) -- Game, not NPC Dialogue
     luaunit.assertEquals(#self.log, 0)
 end
 
 function TestGameMessage:testAnyMatchesUnionOfOwnGroups()
     self:addWired({ type = "any" })
-    self:push("Welcome to RuneScape.", 0)   -- Game
-    self:push("A bar of iron.", 29)         -- Examine
-    self:push("You have a new task.", 116)  -- NPC Dialogue
+    self:push("Welcome to RuneScape.", 0)    -- Game
+    self:push("A bar of iron.", 29)          -- Examine is outside Game Message
+    self:push("News from the world.", 115)   -- Broadcast
+    self:push("You have a new task.", 116)   -- NPC Dialogue
     luaunit.assertEquals(#self.log, 3)
 end
 

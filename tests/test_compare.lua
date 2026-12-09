@@ -55,23 +55,25 @@ function TestCompare:testOperationUsesFullWidthBand()
 end
 
 function TestCompare:testComparisonsAndBooleanOperatorsShareLogicGroup()
-    for _, key in ipairs({ "std.compare", "std.and", "std.or", "std.not", "std.xor" }) do
-        luaunit.assertEquals(self.registry:GetNodeType(key).category, "boolean")
+    for _, key in ipairs({ "std.compare", "std.and", "std.or", "std.not", "std.xor", "std.select" }) do
+        luaunit.assertEquals(self.registry:GetNodeType(key).category, "logic")
     end
     local palette = Palette.new()
     palette:Open(self.registry, nil, { screenX = 0, screenY = 0, anchorGX = 0, anchorGY = 0 })
     local comparisonKeys = {}
     for _, row in ipairs(palette.rows) do
         luaunit.assertNotEquals(row.category, "compare")
-        luaunit.assertNotEquals(row.category, "logic")
-        if row.header and row.category == "boolean" then
+        luaunit.assertNotEquals(row.category, "boolean")
+        if row.header and row.category == "logic" then
             luaunit.assertEquals(row.label, "Logic")
         end
-        if not row.header and row.category == "boolean" then
+        if not row.header and row.category == "logic" then
             comparisonKeys[#comparisonKeys + 1] = row.typeKey
         end
     end
-    luaunit.assertItemsEquals(comparisonKeys, { "std.compare", "std.and", "std.or", "std.not", "std.xor" })
+    luaunit.assertItemsEquals(comparisonKeys, {
+        "std.compare", "std.and", "std.or", "std.not", "std.xor", "std.select",
+    })
 end
 
 return {}

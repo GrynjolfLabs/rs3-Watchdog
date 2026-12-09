@@ -8,7 +8,7 @@ TestChatTypesChoices = {}
 function TestChatTypesChoices:testGameMessageChoicesLeadWithAny()
     local choices = ChatTypes.Choices(ChatTypes.GAME_MESSAGE)
     luaunit.assertEquals(choices[1], { value = "any", label = "Any" })
-    luaunit.assertEquals(#choices, 8)
+    luaunit.assertEquals(#choices, 7)
 end
 
 function TestChatTypesChoices:testPlayerChatChoicesLeadWithAny()
@@ -25,17 +25,28 @@ function TestChatTypesMatcher:setUp()
 end
 
 function TestChatTypesMatcher:testNamedGroupMatchesOnlyItsIds()
-    luaunit.assertTrue(self.game("examine", 27))
-    luaunit.assertTrue(self.game("examine", 28))
-    luaunit.assertTrue(self.game("examine", 29))
-    luaunit.assertFalse(self.game("examine", 0)) -- Game, not Examine
+    -- Broadcast is the multi-id Game Message group. Examine is not a group.
+    luaunit.assertTrue(self.game("broadcast", 115))
+    luaunit.assertTrue(self.game("broadcast", 125))
+    luaunit.assertTrue(self.game("broadcast", 127))
+    luaunit.assertTrue(self.game("broadcast", 137))
+    luaunit.assertTrue(self.game("broadcast", 138))
+    luaunit.assertTrue(self.game("broadcast", 139))
+    luaunit.assertFalse(self.game("broadcast", 0)) -- Game, not Broadcast
+    luaunit.assertTrue(self.game("game", 0))
+    luaunit.assertFalse(self.game("game", 27))
+    luaunit.assertFalse(self.game("game", 28))
+    luaunit.assertFalse(self.game("game", 29))
 end
 
 function TestChatTypesMatcher:testAnyIsUnionOfOwnGroups()
-    for _, id in ipairs({ 0, 27, 116, 115, 109, 5, 126 }) do
+    for _, id in ipairs({ 0, 116, 115, 109, 5, 126 }) do
         luaunit.assertTrue(self.game("any", id))
     end
-    -- A Player Chat id does not leak into Game Message's Any.
+    -- Examine ids are outside Game Message. A Player Chat id does not leak in either.
+    luaunit.assertFalse(self.game("any", 27))
+    luaunit.assertFalse(self.game("any", 28))
+    luaunit.assertFalse(self.game("any", 29))
     luaunit.assertFalse(self.game("any", 2))
     luaunit.assertFalse(self.game("any", 41))
 end
