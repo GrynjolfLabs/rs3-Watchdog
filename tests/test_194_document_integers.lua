@@ -20,6 +20,7 @@ local Dialog = require("src/ui/dialog")
 local Compress = require("src/compress")
 local Registry = require("registry")
 local DocIntegers = require("src/doc_integers")
+local WatchdogMigrations = require("src/watchdog_migrations")
 
 local function newFakePersistentDB()
     local db = { data = {} }
@@ -110,6 +111,7 @@ function TestDocumentIntegers:setUp()
 end
 
 function TestDocumentIntegers:tearDown()
+    WatchdogMigrations.Bind(nil)
     Presets.SetLoadFailed(nil)
     Presets.SetSaveFailed(nil)
     PersistentDB = nil
@@ -290,7 +292,8 @@ function TestDocumentIntegers:testAnAlertKeyBelow1IsSavedAs1WithoutChangingItsGr
         layout = layout,
     })
 
-    local loaded, unread = Store.LoadScope("global")
+    WatchdogMigrations.Bind(self.registry)
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     local saved = decodeToken(PersistentDB:GetString("scope_global_alert_2"))
     luaunit.assertEquals(saved.version, 1)
@@ -300,7 +303,6 @@ function TestDocumentIntegers:testAnAlertKeyBelow1IsSavedAs1WithoutChangingItsGr
     luaunit.assertNil(saved.migrations)
     luaunit.assertNil(saved.graph.migrations)
     luaunit.assertEquals(unread, {})
-    local restored = Store.RestoreAll(loaded, self.registry)
     luaunit.assertEquals(#restored, 1)
     luaunit.assertEquals(restored[1].name, "Horn")
 end
@@ -448,12 +450,13 @@ function TestDocumentIntegers:testAnAlertKeyAt1LoadsAndTheIntegerIsNotRewritten(
     PersistentDB:SetString("scope_global_alert_2", token)
     local writes = watchWrites()
 
-    local loaded, unread = Store.LoadScope("global")
+    WatchdogMigrations.Bind(self.registry)
+    local _, unread, _, restored = Store.LoadScope("global")
 
     luaunit.assertEquals(writes(), 0)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_2"), token)
     luaunit.assertEquals(unread, {})
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
+    luaunit.assertEquals(#restored, 1)
 end
 
 function TestDocumentIntegers:testAnAlertKeyAbove1StaysUnarmedAndTheLoadDialogNamesIt()
@@ -468,10 +471,10 @@ function TestDocumentIntegers:testAnAlertKeyAbove1StaysUnarmedAndTheLoadDialogNa
     })
     PersistentDB:SetString("scope_global_alert_2", future)
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     luaunit.assertEquals(unread, { "Horn" })
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(#restored, 0)
     luaunit.assertEquals(loaded.entries[1].name, "Horn")
     luaunit.assertNil(loaded.entries[1].graph)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_2"), future)
@@ -533,13 +536,13 @@ function TestDocumentIntegers:testAMissingSnapshotIntegerStaysOnDiskAndIsNotStam
     })
     PersistentDB:SetString("scope_presets_4", payload)
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
     local presets = Presets.Load()
 
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_2"), alert)
     luaunit.assertNil(decodeToken(alert).version)
     luaunit.assertEquals(unread, { "Horn" })
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(#restored, 0)
     luaunit.assertNil(loaded.entries[1].graph)
     local parent = { id = "missing-snapshot" }
     local restore = installDialogHost()

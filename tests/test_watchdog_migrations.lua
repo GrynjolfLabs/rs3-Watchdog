@@ -109,7 +109,7 @@ function TestWatchdogMigrations:testAMissingLevelOnScopeLoadRewritesSavesAndThen
     plantSplit("Gate", oldGraph(), oldLayout())
     local scopeBefore = PersistentDB:GetString("scope_global")
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     luaunit.assertEquals(unread, {})
     luaunit.assertEquals(loaded.entries[1].name, "Gate")
@@ -148,7 +148,6 @@ function TestWatchdogMigrations:testAMissingLevelOnScopeLoadRewritesSavesAndThen
     local scope = untok(scopeBefore)
     luaunit.assertEquals(scope.version, 3)
 
-    local restored = Store.RestoreAll(loaded, self.registry)
     luaunit.assertEquals(#restored, 1)
     luaunit.assertEquals(restored[1].id, 4)
 end
@@ -161,7 +160,7 @@ function TestWatchdogMigrations:testASavedLevelOfTwoDoesNotChangeTheGraphOrTheLa
     local alertBefore = PersistentDB:GetString("scope_global_alert_4")
     local scopeBefore = PersistentDB:GetString("scope_global")
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     luaunit.assertEquals(unread, {})
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].controls.dismissOn, "mouse")
@@ -171,7 +170,7 @@ function TestWatchdogMigrations:testASavedLevelOfTwoDoesNotChangeTheGraphOrTheLa
     luaunit.assertEquals(loaded.entries[1].layout, layout)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), alertBefore)
     luaunit.assertEquals(PersistentDB:GetString("scope_global"), scopeBefore)
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
+    luaunit.assertEquals(#restored, 1)
 end
 
 function TestWatchdogMigrations:testASecondScopeLoadAddsNoPlayerInput()
@@ -294,12 +293,12 @@ function TestWatchdogMigrations:testASnapshotBelowOneAndALevelAboveTwoLeavesTheB
     }))
     PersistentDB:SetString("scope_global_alert_4", before)
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     luaunit.assertEquals(loaded.entries[1].name, "Future")
     luaunit.assertNil(loaded.entries[1].graph)
     luaunit.assertEquals(unread, { "Future" })
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(#restored, 0)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), before)
 end
 
@@ -328,7 +327,7 @@ function TestWatchdogMigrations:testAThrowingGraphDoesNotStopTheRestOfTheScope()
         layout = oldLayout(),
     }))
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     luaunit.assertEquals(unread, { "Broken" })
     luaunit.assertEquals(loaded.entries[1].graph.nodes[2].type, "trigger.npc_spawn")
@@ -337,7 +336,7 @@ function TestWatchdogMigrations:testAThrowingGraphDoesNotStopTheRestOfTheScope()
     luaunit.assertEquals(loaded.entries[3].graph.nodes[2].type, "trigger.npc_spawn")
     luaunit.assertEquals(loaded.entries[3].graph.migrations.Watchdog, 2)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_2"), broken)
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 2)
+    luaunit.assertEquals(#restored, 2)
 end
 
 function TestWatchdogMigrations:testAThrowWhileArmingPutsTheSavedGraphBack()
@@ -345,51 +344,94 @@ function TestWatchdogMigrations:testAThrowWhileArmingPutsTheSavedGraphBack()
     RewriteEntitySpawn.Apply = function()
         error("spawn rewrite failed")
     end
-    local graph = oldGraph()
-    local layout = oldLayout()
-    local doc = {
+    local gate = token({
+        version = 1,
+        graph = oldGraph(),
+        layout = oldLayout(),
+    })
+    PersistentDB:SetString("scope_global", token({
+        version = 3,
         entries = {
-            { id = 4, kind = "alert", name = "Gate", enabled = true, graph = graph, layout = layout },
-            {
-                id = 5,
-                kind = "alert",
-                name = "Kept",
-                enabled = true,
-                graph = {
-                    version = 1,
-                    migrations = { Watchdog = 2 },
-                    nodes = {
-                        {
-                            id = 1,
-                            type = "action.screen_flash",
-                            controls = { color = { r = 1, g = 2, b = 3, a = 4 } },
-                        },
-                    },
-                    connections = {},
-                },
-                layout = {},
-            },
+            { id = 4, kind = "alert", name = "Gate", enabled = true },
+            { id = 5, kind = "alert", name = "Kept", enabled = true },
         },
-    }
+    }))
+    PersistentDB:SetString("scope_global_alert_4", gate)
+    PersistentDB:SetString("scope_global_alert_5", token({
+        version = 1,
+        graph = {
+            version = 1,
+            migrations = { Watchdog = 2 },
+            nodes = {
+                {
+                    id = 1,
+                    type = "action.screen_flash",
+                    controls = { color = { r = 1, g = 2, b = 3, a = 4 } },
+                },
+            },
+            connections = {},
+        },
+        layout = {},
+    }))
 
-    local restored = Store.RestoreAll(doc, self.registry)
+    local loaded, _, _, restored = Store.LoadScope("global")
     RewriteEntitySpawn.Apply = inner
 
     luaunit.assertEquals(#restored, 1)
     luaunit.assertEquals(restored[1].id, 5)
-    luaunit.assertEquals(graph, oldGraph())
-    luaunit.assertEquals(layout, oldLayout())
-    luaunit.assertTrue(Store.SaveAlert("global", doc.entries[1]))
-    local saved = untok(PersistentDB:GetString("scope_global_alert_4"))
-    luaunit.assertEquals(saved.graph, oldGraph())
-    luaunit.assertEquals(saved.layout, oldLayout())
+    luaunit.assertNil(loaded.entries[1].graph)
+    luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), gate)
 
-    local again = Store.RestoreAll(doc, self.registry)
+    local _, _, _, again = Store.LoadScope("global")
+    local saved = untok(PersistentDB:GetString("scope_global_alert_4"))
     luaunit.assertEquals(#again, 2)
-    luaunit.assertEquals(graph.migrations.Watchdog, 2)
-    luaunit.assertEquals(#graph.nodes, 3)
-    luaunit.assertNil(graph.nodes[1].controls.dismissOn)
-    luaunit.assertEquals(#layout, 3)
+    luaunit.assertEquals(saved.graph.migrations.Watchdog, 2)
+    luaunit.assertEquals(#saved.graph.nodes, 3)
+    luaunit.assertNil(saved.graph.nodes[1].controls.dismissOn)
+    luaunit.assertEquals(#saved.layout, 3)
+end
+
+function TestWatchdogMigrations:testScopeLoadDeserializesEachAlertOnce()
+    local calls = 0
+    local inner = LibNodeGraph.Deserialize
+    LibNodeGraph.Deserialize = function(...)
+        calls = calls + 1
+        return inner(...)
+    end
+    local function alertToken(id, watchdog)
+        return token({
+            version = 1,
+            graph = {
+                version = 1,
+                migrations = { Watchdog = watchdog },
+                nodes = { { id = id, type = "fixture.note", controls = {} } },
+                connections = {},
+            },
+            layout = {},
+        })
+    end
+    local refused = alertToken(1, 3)
+    PersistentDB:SetString("scope_global", token({
+        version = 3,
+        entries = {
+            { id = 1, kind = "alert", name = "First", enabled = true },
+            { id = 2, kind = "alert", name = "Refused", enabled = true },
+            { id = 3, kind = "alert", name = "Third", enabled = true },
+        },
+    }))
+    PersistentDB:SetString("scope_global_alert_1", alertToken(1, 2))
+    PersistentDB:SetString("scope_global_alert_2", refused)
+    PersistentDB:SetString("scope_global_alert_3", alertToken(3, 2))
+
+    local _, unread, _, restored = Store.LoadScope("global")
+    LibNodeGraph.Deserialize = inner
+
+    luaunit.assertEquals(calls, 3)
+    luaunit.assertEquals(#restored, 2)
+    luaunit.assertEquals(restored[1].id, 1)
+    luaunit.assertEquals(restored[2].id, 3)
+    luaunit.assertEquals(unread, { "Refused" })
+    luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_2"), refused)
 end
 
 function TestWatchdogMigrations:testAPresetPayloadBelowOneAndALevelAboveTwoLeavesTheBytes()
@@ -452,7 +494,7 @@ function TestWatchdogMigrations:testASnapshotBelowOneIsSavedAsOneWhenTheGraphIsK
         layout = layout,
     }))
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     local saved = untok(PersistentDB:GetString("scope_global_alert_4"))
     luaunit.assertEquals(saved.version, 1)
@@ -461,7 +503,7 @@ function TestWatchdogMigrations:testASnapshotBelowOneIsSavedAsOneWhenTheGraphIsK
     luaunit.assertEquals(saved.layout, layout)
     luaunit.assertEquals(unread, {})
     luaunit.assertEquals(loaded.entries[1].graph.migrations.Watchdog, 2)
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
+    luaunit.assertEquals(#restored, 1)
 end
 
 function TestWatchdogMigrations:testASnapshotBelowOneIsSavedAsOneWhenTheWalkRewrites()
@@ -477,7 +519,7 @@ function TestWatchdogMigrations:testASnapshotBelowOneIsSavedAsOneWhenTheWalkRewr
         layout = oldLayout(),
     }))
 
-    local loaded = Store.LoadScope("global")
+    local loaded, _, _, restored = Store.LoadScope("global")
 
     local saved = untok(PersistentDB:GetString("scope_global_alert_4"))
     luaunit.assertEquals(saved.version, 1)
@@ -485,7 +527,7 @@ function TestWatchdogMigrations:testASnapshotBelowOneIsSavedAsOneWhenTheWalkRewr
     luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.npc_spawn")
     luaunit.assertNil(saved.graph.nodes[1].controls.dismissOn)
     luaunit.assertEquals(loaded.entries[1].graph.migrations.Watchdog, 2)
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
+    luaunit.assertEquals(#restored, 1)
 end
 
 function TestWatchdogMigrations:testAPresetPayloadBelowOneIsSavedAsOneWhenTheGraphIsKept()
@@ -540,12 +582,12 @@ function TestWatchdogMigrations:testAWatchdogMigrationsAboveTwoStaysUnarmedAndNa
     plantSplit("Future", graph, oldLayout())
     local before = PersistentDB:GetString("scope_global_alert_4")
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     luaunit.assertEquals(loaded.entries[1].name, "Future")
     luaunit.assertNil(loaded.entries[1].graph)
     luaunit.assertEquals(unread, { "Future" })
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(#restored, 0)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), before)
 end
 
@@ -557,12 +599,12 @@ function TestWatchdogMigrations:testAFailedSaveOfAMigratedGraphDoesNotArm()
         return false
     end
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     luaunit.assertEquals(loaded.entries[1].name, "Gate")
     luaunit.assertNil(loaded.entries[1].graph)
     luaunit.assertEquals(unread, { "Gate" })
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(#restored, 0)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), before)
     luaunit.assertEquals(PersistentDB:GetString("scope_global"), scopeBefore)
 end
@@ -608,11 +650,11 @@ function TestWatchdogMigrations:testARefusingStdFunctionLeavesTheAlertUnarmed()
     plantSplit("Future", graph, oldLayout())
     local before = PersistentDB:GetString("scope_global_alert_4")
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
 
     luaunit.assertEquals(unread, { "Future" })
     luaunit.assertNil(loaded.entries[1].graph)
-    luaunit.assertEquals(#Store.RestoreAll(loaded, registry), 0)
+    luaunit.assertEquals(#restored, 0)
     luaunit.assertEquals(PersistentDB:GetString("scope_global_alert_4"), before)
     local saved = untok(before)
     luaunit.assertEquals(saved.graph.migrations.LibNodeGraphStd, 9)
@@ -651,8 +693,8 @@ function TestWatchdogMigrations:testLegacyBucketCopySavesLevelTwoAndLeavesTheOld
     luaunit.assertEquals(#saved.graph.nodes, 3)
     luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.npc_spawn")
     luaunit.assertEquals(untok(PersistentDB:GetString("scope_global")).version, 3)
-    local loaded = Store.LoadScope("global")
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 1)
+    local _, _, _, restored = Store.LoadScope("global")
+    luaunit.assertEquals(#restored, 1)
 end
 
 function TestWatchdogMigrations:testAFailedLegacyCopyDoesNotArm()
@@ -667,11 +709,11 @@ function TestWatchdogMigrations:testAFailedLegacyCopyDoesNotArm()
     luaunit.assertNotNil(failure)
     luaunit.assertEquals(PersistentDB:GetString("global"), text)
     luaunit.assertNil(PersistentDB:GetString("scope_global"))
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
     luaunit.assertEquals(unread, { "Gate" })
     luaunit.assertEquals(loaded.entries[1].name, "Gate")
     luaunit.assertNil(loaded.entries[1].graph)
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(#restored, 0)
     luaunit.assertEquals(PersistentDB:GetString("global"), text)
 end
 
@@ -691,11 +733,11 @@ function TestWatchdogMigrations:testARefusedLegacyCopySavesTheGraphAndDoesNotArm
     luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.entity_spawn")
     luaunit.assertNil(saved.graph.migrations.LibNodeGraphStd)
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
     luaunit.assertEquals(loaded.entries[1].name, "Gate")
     luaunit.assertNil(loaded.entries[1].graph)
     luaunit.assertEquals(unread, { "Gate" })
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(#restored, 0)
     local again = untok(PersistentDB:GetString("scope_global_alert_4"))
     luaunit.assertEquals(again.graph.migrations.Watchdog, 3)
     luaunit.assertEquals(again.graph.nodes[1].controls.dismissOn, "mouse")
@@ -725,10 +767,10 @@ function TestWatchdogMigrations:testARefusingStdMigrateOnALegacyCopySavesTheGrap
     luaunit.assertEquals(saved.graph.nodes[1].controls.dismissOn, "mouse")
     luaunit.assertEquals(saved.graph.nodes[2].type, "trigger.entity_spawn")
 
-    local loaded, unread = Store.LoadScope("global")
+    local loaded, unread, _, restored = Store.LoadScope("global")
     luaunit.assertEquals(unread, { "Gate" })
     luaunit.assertNil(loaded.entries[1].graph)
-    luaunit.assertEquals(#Store.RestoreAll(loaded, self.registry), 0)
+    luaunit.assertEquals(#restored, 0)
     local again = untok(PersistentDB:GetString("scope_global_alert_4"))
     luaunit.assertEquals(again.graph.migrations.LibNodeGraphStd, 9)
     luaunit.assertNil(again.graph.migrations.Watchdog)

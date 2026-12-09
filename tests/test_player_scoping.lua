@@ -1,7 +1,7 @@
 -- Exercises runtime.lua's player-scoping + armed/resident lifecycle (#89) through its injected
 -- seams: the fake event source (fake_event_source.lua) drives `GameStateChanged`, a fake identity
 -- source stands in for the client `Player` read, and a fake Bucket loader stands in for
--- Store.LoadKey + Store.RestoreAll. No client globals are touched - this is the headless proof
+-- Store.LoadScope. No client globals are touched - this is the headless proof
 -- the acceptance criteria call for.
 --
 -- The model under test: `global` is armed at plugin start and never disarmed; a character Bucket

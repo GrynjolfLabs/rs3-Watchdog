@@ -363,8 +363,7 @@ function TestScopeEdits:testAutosaveWritesTheOpenGraphAndLayout()
     luaunit.assertEquals(loaded.entries[1].layout[1].id, nodeId)
     luaunit.assertEquals(loaded.entries[1].layout[1].x, 12)
     luaunit.assertEquals(loaded.entries[1].layout[1].y, 34)
-    local restored = Store.RestoreAll(loaded, self.registry)
-    luaunit.assertEquals(#restored[1].graph:GetNodes(), 2)
+    luaunit.assertEquals(#loaded.entries[1].graph.nodes, 2)
 end
 
 -- A save while the node is still on 1.5, -0.5 writes 2, -1 and leaves the live point there.
@@ -381,9 +380,6 @@ function TestScopeEdits:testAutosaveDuringADragWritesIntegersWithoutMovingTheNod
     local loaded = Store.LoadScope("global")
     luaunit.assertEquals(loaded.entries[1].layout[1].x, 2)
     luaunit.assertEquals(loaded.entries[1].layout[1].y, -1)
-    local restored = Store.RestoreAll(loaded, self.registry)
-    luaunit.assertEquals(restored[1].layout[nodeId].x, 2)
-    luaunit.assertEquals(restored[1].layout[nodeId].y, -1)
 end
 
 -- Opening a saved 1.5, -1.5 leaves that point. The next save writes 2, -2 and does not snap it.
@@ -397,19 +393,13 @@ function TestScopeEdits:testFractionalAlertLayoutStaysUntilTheAlertIsSavedAgain(
     local loaded = Store.LoadScope("global")
     luaunit.assertEquals(loaded.entries[1].layout[1].x, 1.5)
     luaunit.assertEquals(loaded.entries[1].layout[1].y, -1.5)
-    local restored = Store.RestoreAll(loaded, self.registry)
-    local layout = restored[1].layout
-    local live = layout[nodeId]
-    luaunit.assertEquals(live.x, 1.5)
-    luaunit.assertEquals(live.y, -1.5)
-    luaunit.assertEquals(Store.LoadScope("global").entries[1].layout[1].x, 1.5)
-    luaunit.assertEquals(Store.LoadScope("global").entries[1].layout[1].y, -1.5)
+    local layout = { [nodeId] = { x = 1.5, y = -1.5 } }
 
     self.edits:NoteSaved("global")
-    self.edits:Autosave("global", id, restored[1].graph, layout)
+    self.edits:Autosave("global", id, graph, layout)
 
-    luaunit.assertEquals(live.x, 1.5)
-    luaunit.assertEquals(live.y, -1.5)
+    luaunit.assertEquals(layout[nodeId].x, 1.5)
+    luaunit.assertEquals(layout[nodeId].y, -1.5)
     local saved = Store.LoadScope("global")
     luaunit.assertEquals(saved.entries[1].layout[1].x, 2)
     luaunit.assertEquals(saved.entries[1].layout[1].y, -2)
@@ -1076,8 +1066,6 @@ function TestScopeEdits:testATooBigAlertWarnsOnceWhileItStaysOpen()
     self:splitGlobal()
     local alertBefore = PersistentDB:GetString("scope_global_alert_" .. id)
     local scopeBefore = PersistentDB:GetString("scope_global")
-    local restored = Store.RestoreAll(self.doc, self.registry)
-    graph = restored[1].graph
     self.edits:NoteSaved("global")
     local reasons = {}
     self.edits.onSaveFailed = function(reason) reasons[#reasons + 1] = reason end
@@ -1098,8 +1086,6 @@ end
 function TestScopeEdits:testASuccessfulSaveWarnsAboutSizeAgain()
     local id, graph = self:seedAlert("Essay", true)
     self:splitGlobal()
-    local restored = Store.RestoreAll(self.doc, self.registry)
-    graph = restored[1].graph
     self.edits:NoteSaved("global")
     local reasons = {}
     self.edits.onSaveFailed = function(reason) reasons[#reasons + 1] = reason end
@@ -1123,8 +1109,6 @@ end
 function TestScopeEdits:testClosingTheAlertShowsTheSizeWarningAgain()
     local id, graph = self:seedAlert("Essay", true)
     self:splitGlobal()
-    local restored = Store.RestoreAll(self.doc, self.registry)
-    graph = restored[1].graph
     self.edits:NoteSaved("global")
     local reasons = {}
     self.edits.onSaveFailed = function(reason) reasons[#reasons + 1] = reason end
@@ -1159,14 +1143,9 @@ end
 
 function TestScopeEdits:testAutosaveLeavesTheOtherAlertBytesAlone()
     local kept = self:seedAlert("Kept", true)
-    local edited = self:seedAlert("Horn", true)
+    local edited, horn = self:seedAlert("Horn", true)
     self:splitGlobal()
     Store.FindById(self.doc, kept).graph.nodes[1].controls = { text = "not this alert" }
-    local restored = Store.RestoreAll(self.doc, self.registry)
-    local horn
-    for _, alert in ipairs(restored) do
-        if alert.id == edited then horn = alert.graph end
-    end
     local nodeId = horn:AddNode("fixture.trigger")
     self.edits:NoteSaved("global")
 
@@ -1197,12 +1176,11 @@ function TestScopeEdits:testRenameLeavesTheGraphBytes()
 end
 
 function TestScopeEdits:testOpeningAnAlertAndClosingItWritesNothing()
-    local id = self:seedAlert("Horn", true)
+    local id, graph = self:seedAlert("Horn", true)
     self:splitGlobal()
-    local restored = Store.RestoreAll(self.doc, self.registry)
 
     self.edits:NoteSaved("global")
-    local result = self.edits:Autosave("global", id, restored[1].graph, restored[1].layout)
+    local result = self.edits:Autosave("global", id, graph, {})
     self.edits:NoteClosed()
 
     luaunit.assertEquals(result.kind, "leave")

@@ -394,11 +394,9 @@ function TestExport:testImportReportsUnknownNodeTypesNonBlocking()
     luaunit.assertTrue(type(report.message) == "string")
     luaunit.assertStrContains(report.message, "WeirdThing")
     luaunit.assertEquals(#doc.entries, 1)
-    -- Placeholder lands in the live graph the same way bucket load does (#53 / #79).
-    local restored = Store.RestoreAll(doc, self.registry)
-    luaunit.assertEquals(#restored, 1)
+    luaunit.assertEquals(#report.live, 1)
     local unknown = 0
-    for _, node in pairs(restored[1].graph.nodes) do
+    for _, node in pairs(report.live[1].graph.nodes) do
         if node.typeKey == LibNodeGraph.UNKNOWN_TYPE then
             unknown = unknown + 1
             luaunit.assertEquals(node.unknown.type, "future.WeirdThing")

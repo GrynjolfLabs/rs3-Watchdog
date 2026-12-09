@@ -191,12 +191,9 @@ runtime:SetBucketLoader(function(trackingId)
     -- startup list did not see (the list failed, or they were not on disk
     -- yet) moves here. A failure uses the old document and tells the player.
     queueSaveFailure(Store.MigrateScope(key))
-    local playerDoc, unread, problem = Store.LoadScope(key)
+    local playerDoc, unread, problem, restoredChar = Store.LoadScope(key)
     queueLoadNotice(unread, problem)
     presentLoadNotices()
-    local restoredChar = {}
-    local ok, r = pcall(function() return Store.RestoreAll(playerDoc, registry) end)
-    if ok and r ~= nil then restoredChar = r end
     for _, alert in ipairs(restoredChar) do
         alert.entry = Store.FindById(playerDoc, alert.id)
     end
@@ -216,18 +213,8 @@ end
 -- queued here and shown when the shell opens. The legacy value is not written.
 queueSaveFailure(Presets.Migrate())
 
-local document, globalUnread, globalProblem = Store.LoadScope("global")
+local document, globalUnread, globalProblem, restored = Store.LoadScope("global")
 queueLoadNotice(globalUnread, globalProblem)
-
-local restored = {}
-do
-    local ok, all = pcall(function() return Store.RestoreAll(document, registry) end)
-    if ok and all ~= nil then
-        restored = all
-    elseif log ~= nil then
-        log("Watchdog: RestoreAll failed - " .. tostring(all))
-    end
-end
 
 for _, alert in ipairs(restored) do
     local entry = Store.FindById(document, alert.id)

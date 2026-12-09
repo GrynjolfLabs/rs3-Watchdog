@@ -491,36 +491,6 @@ function Store.UpdateAlertGraph(doc, id, graph, layout)
     return true
 end
 
---- Restore --------------------------------------------------------------------------------
-
--- Every alert leaf. Unknown node types load as placeholders. A throw puts
--- the saved graph and layout back and skips that alert.
----@param doc Watchdog.Bucket
----@param registry LibNodeGraph.Registry
----@return Watchdog.RestoredAlert[]  # one live alert per restorable leaf, in tree order
-function Store.RestoreAll(doc, registry)
-    local restored = {}
-    for _, entry in ipairs(Store.Leaves(doc)) do
-        local graph, _, err = WatchdogMigrations.TryDeserialize(entry.graph, registry, {
-            onUnknown = "placeholder",
-            layout = entry.layout,
-        })
-        if graph ~= nil then
-            Text.StripGraphText(graph)
-            restored[#restored + 1] = {
-                id = entry.id,
-                name = entry.name,
-                graph = graph,
-                layout = layoutFromArray(entry.layout),
-                enabled = normalizeEnabled(entry.enabled),
-            }
-        elseif log ~= nil then
-            log("Watchdog: skipping unrestorable alert '" .. tostring(entry.name) .. "' - " .. tostring(err))
-        end
-    end
-    return restored
-end
-
 --- InfoBox strip position -----------------------------------------------------------------
 -- Its own plain JSON string, like the toast anchor. The legacy `global`
 -- document is the last scope that stores it. The migration onto `scope_global`
@@ -591,11 +561,11 @@ local function moveInfoboxAnchor(doc)
 end
 
 -- Dismiss On and a fixed Entity Spawn kind run inside Deserialize, on the
--- saved document, before RestoreAll arms. A data load writes the alert key
--- only when that table changed. When identity is set, a nil graph is dropped
--- from memory so that alert does not fire. The previous bytes stay.
--- A throw is that same nil graph for the one alert. When identity is nil,
--- this does not save. That path is the legacy bucket. The startup copy
+-- saved document. A data load writes the alert key only when that table
+-- changed. When identity is set, a nil graph is dropped so that alert does
+-- not fire, and a kept live graph is appended for arming. The previous
+-- bytes stay. A throw is that same nil graph. When identity is nil this
+-- does not save or arm. That path is the legacy bucket. The startup copy
 -- saves the new alert keys.
 --
 -- A snapshot integer below current is recorded in pendingSnapshotStamp.
@@ -605,7 +575,8 @@ local pendingSnapshotStamp = setmetatable({}, { __mode = "k" })
 local writeToken
 ---@param entries Watchdog.Entry[]|nil
 ---@param identity string|nil
-local function migrateSavedGraphs(entries, identity)
+---@param restored Watchdog.RestoredAlert[]|nil
+local function migrateSavedGraphs(entries, identity, restored)
     local registry = WatchdogMigrations.Bound()
     if registry == nil then return end
     local function migrateEntries(list)
@@ -615,17 +586,18 @@ local function migrateSavedGraphs(entries, identity)
                     local pending = pendingSnapshotStamp[entry]
                     pendingSnapshotStamp[entry] = nil
                     local ran = LibNodeGraph ~= nil and LibNodeGraph.Deserialize ~= nil
-                    local graph, changed
+                    local live, changed, err
                     if ran then
-                        graph, changed = WatchdogMigrations.TryDeserialize(entry.graph, registry, {
+                        live, changed, err = WatchdogMigrations.TryDeserialize(entry.graph, registry, {
                             onUnknown = "placeholder",
                             layout = entry.layout,
                         })
                     end
-                    if ran and graph == nil then
-                        if identity ~= nil then
-                            entry.graph = nil
-                            entry.layout = nil
+                    if ran and live == nil and identity ~= nil then
+                        entry.graph = nil
+                        entry.layout = nil
+                        if log ~= nil then
+                            log("Watchdog: skipping unrestorable alert '" .. tostring(entry.name) .. "' - " .. tostring(err))
                         end
                     elseif ran and changed and identity ~= nil then
                         local ok = Store.SaveAlert(identity, entry)
@@ -639,6 +611,16 @@ local function migrateSavedGraphs(entries, identity)
                             entry.graph = nil
                             entry.layout = nil
                         end
+                    end
+                    if restored ~= nil and identity ~= nil and live ~= nil and type(entry.graph) == "table" then
+                        Text.StripGraphText(live)
+                        restored[#restored + 1] = {
+                            id = entry.id,
+                            name = entry.name,
+                            graph = live,
+                            layout = layoutFromArray(entry.layout),
+                            enabled = normalizeEnabled(entry.enabled),
+                        }
                     end
                 end
                 if entry.children ~= nil then
@@ -1104,15 +1086,16 @@ end
 ---@return Watchdog.Bucket doc
 ---@return string[]|nil unreadNames
 ---@return "unreadable"|nil problem
+---@return Watchdog.RestoredAlert[] restored  # live graphs from this load, in tree order
 function Store.LoadScope(identity)
-    if PersistentDB == nil then return Store.Empty() end
+    if PersistentDB == nil then return Store.Empty(), nil, nil, {} end
     local key = scopeStorageKey(identity)
-    if key == nil then return Store.Empty() end
+    if key == nil then return Store.Empty(), nil, nil, {} end
     local text
     local got = pcall(function() text = PersistentDB:GetString(key) end)
     if not got then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable"
+        return Store.Empty(), nil, "unreadable", {}
     end
     if type(text) ~= "string" or text == "" then
         if legacyIdentity(identity) then
@@ -1138,22 +1121,22 @@ function Store.LoadScope(identity)
                 end
                 disarm(doc.entries)
                 if #unread > 0 then
-                    return doc, unread
+                    return doc, unread, nil, {}
                 end
             end
-            return doc
+            return doc, nil, nil, {}
         end
-        return Store.Empty()
+        return Store.Empty(), nil, nil, {}
     end
     local payload = decodeToken(text)
     if payload == nil or type(payload.entries) ~= "table" then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable"
+        return Store.Empty(), nil, "unreadable", {}
     end
     local relation = DocIntegers.classify(payload.version, SCOPE_DOC_VERSION)
     if relation == "above" or relation == "missing" then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable"
+        return Store.Empty(), nil, "unreadable", {}
     end
     -- Stamp before attach clears graphs on the same tables. The write is the
     -- integer only. Entries are already the ones that were on disk.
@@ -1163,7 +1146,8 @@ function Store.LoadScope(identity)
     end
     attachAlertGraphs(identity, payload.entries)
     stripEntryNames(payload.entries)
-    migrateSavedGraphs(payload.entries, identity)
+    local restored = {}
+    migrateSavedGraphs(payload.entries, identity, restored)
     local unread = {}
     local function collectUnread(entries)
         for _, entry in ipairs(entries or {}) do
@@ -1177,7 +1161,7 @@ function Store.LoadScope(identity)
     collectUnread(payload.entries)
     -- Not part of this document. The legacy migration is what copies it.
     payload.infoboxAnchor = nil
-    return payload, unread
+    return payload, unread, nil, restored
 end
 
 -- The new key is absent, so this scope still lives on the legacy document.
