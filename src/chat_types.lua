@@ -52,6 +52,7 @@ end
 
 ---@param groups Watchdog.ChatTypeGroup[]
 ---@return fun(groupKey: string|nil, chatType: any): boolean
+---@return fun(groupKey: string|nil): boolean  # true when groupKey is a named group in this list
 function ChatTypes.Matcher(groups)
     local byKey = {}
     local union = {}
@@ -66,10 +67,33 @@ function ChatTypes.Matcher(groups)
         end
     end
 
-    return function(groupKey, chatType)
+    local function matches(groupKey, chatType)
         local set = (groupKey ~= nil and groupKey ~= "any") and byKey[groupKey] or union
         return set[chatType] == true
     end
+
+    -- True for a named group in this list. Any has no ids, so it is not one.
+    local function hasGroup(groupKey)
+        return groupKey ~= nil and byKey[groupKey] ~= nil
+    end
+
+    return matches, hasGroup
+end
+
+-- Any, a missing key, and an unrecognized key match a chat type that no
+-- Player Chat group lists. A named group still matches only that group's ids.
+local matchesGameGroup, gameHasGroup = ChatTypes.Matcher(ChatTypes.GAME_MESSAGE)
+local matchesPlayerChat = ChatTypes.Matcher(ChatTypes.PLAYER_CHAT)
+
+---@param groupKey string|nil
+---@param chatType any
+---@return boolean
+function ChatTypes.MatchesGameMessage(groupKey, chatType)
+    if gameHasGroup(groupKey) then
+        return matchesGameGroup(groupKey, chatType)
+    end
+    -- "any" on the Player Chat matcher is the union of those groups.
+    return not matchesPlayerChat("any", chatType)
 end
 
 return ChatTypes

@@ -10,7 +10,7 @@ local GameMessage = {}
 ---@field message any     # the tag-stripped chat line (string in practice; guarded in filter)
 ---@field chatType any    # the raw ChatType id the group dropdown filters on
 
-local matchesGroup = ChatTypes.Matcher(ChatTypes.GAME_MESSAGE)
+local matchesGroup = ChatTypes.MatchesGameMessage
 
 local function transform(raw)
     return {
@@ -48,7 +48,7 @@ function GameMessage.Register(registry, runtime)
     registry:RegisterNodeType("trigger.game_message", {
         category = "trigger",
         displayName = "Game Message",
-        description = "Fires on a system/game chat line of a chosen type",
+        description = "Fires on any non-player chat message.",
         pins = {
             { name = "type", kind = "data", direction = "in", dataType = "gameMessageType", default = "any" },
             { name = "contains", kind = "data", direction = "in", dataType = "matcher",
