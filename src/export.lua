@@ -43,6 +43,7 @@ Export.MAX_BYTES = 9999
 ---@field unknownTypes string[]
 ---@field hasChatNode boolean
 ---@field message string|nil
+---@field pending boolean|nil  # true when the keys commit on later logic ticks
 ---@field live Watchdog.RestoredAlert[]  # graphs this import already built
 
 ---@return LibNodeGraph.Codec|nil

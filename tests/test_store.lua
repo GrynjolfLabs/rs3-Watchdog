@@ -57,6 +57,7 @@ function TestStore:setUp()
 end
 
 function TestStore:tearDown()
+    Store.CancelAlertLoads()
     WatchdogMigrations.Bind(nil)
     PersistentDB = nil
 end
@@ -776,6 +777,116 @@ function TestStore:testLoadScopeWalksNestedAlertLeaves()
     local restored = armSaved(self.registry, doc)
     luaunit.assertEquals(#restored, 1)
     luaunit.assertEquals(restored[1].name, "nested")
+end
+
+--- Deferred load: the tree comes back with no graphs. Each pump restores a few. ----------
+
+local function saveSplit(self, doc)
+    WatchdogMigrations.Bind(self.registry)
+    for _, entry in ipairs(Store.Leaves(doc)) do
+        Store.SaveAlert("global", entry)
+    end
+    Store.SaveScope("global", doc)
+end
+
+function TestStore:testReadScopeTreeDoesNotDecodeAlertGraphs()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "alpha", true)
+    seedAlert(self, doc, "beta", true)
+    saveSplit(self, doc)
+
+    local loaded, unread, problem, split = Store.ReadScopeTree("global")
+    luaunit.assertTrue(split)
+    luaunit.assertNil(unread)
+    luaunit.assertNil(problem)
+    luaunit.assertEquals(#Store.Leaves(loaded), 2)
+    for _, entry in ipairs(Store.Leaves(loaded)) do
+        luaunit.assertNil(entry.graph)
+    end
+end
+
+function TestStore:testPumpRestoresTwoAlertGraphsPerCall()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", false),
+        seedAlert(self, doc, "gamma", true),
+    }
+    saveSplit(self, doc)
+    local loaded = Store.ReadScopeTree("global")
+    local got = {}
+    local unread
+    Store.QueueAlertLoads("global", loaded, function(alert)
+        got[#got + 1] = alert.id
+    end, function(names)
+        unread = names
+    end)
+
+    luaunit.assertEquals(Store.PumpAlertLoads(Store.LOADS_PER_TICK), 2)
+    luaunit.assertEquals(got, { ids[1], ids[2] })
+    luaunit.assertNotNil(Store.FindById(loaded, ids[1]).graph)
+    luaunit.assertNotNil(Store.FindById(loaded, ids[2]).graph)
+    luaunit.assertNil(Store.FindById(loaded, ids[3]).graph)
+    luaunit.assertNil(unread)
+    luaunit.assertEquals(Store.FindById(loaded, ids[2]).enabled, false)
+
+    luaunit.assertEquals(Store.PumpAlertLoads(Store.LOADS_PER_TICK), 1)
+    luaunit.assertEquals(got, { ids[1], ids[2], ids[3] })
+    luaunit.assertNotNil(Store.FindById(loaded, ids[3]).graph)
+    luaunit.assertEquals(unread, {})
+    luaunit.assertEquals(Store.PumpAlertLoads(Store.LOADS_PER_TICK), 0)
+end
+
+function TestStore:testRunQueuedAlertRestoresThatGraphImmediately()
+    local doc = Store.Empty()
+    local first = seedAlert(self, doc, "alpha", true)
+    local second = seedAlert(self, doc, "beta", true)
+    saveSplit(self, doc)
+    local loaded = Store.ReadScopeTree("global")
+    local got = {}
+    Store.QueueAlertLoads("global", loaded, function(alert)
+        got[#got + 1] = alert.id
+    end)
+
+    luaunit.assertTrue(Store.RunQueuedAlert("global", second))
+    luaunit.assertEquals(got, { second })
+    luaunit.assertNil(Store.FindById(loaded, first).graph)
+    luaunit.assertNotNil(Store.FindById(loaded, second).graph)
+
+    Store.PumpAlertLoads(Store.LOADS_PER_TICK)
+    luaunit.assertEquals(got, { second, first })
+    luaunit.assertFalse(Store.RunQueuedAlert("global", second))
+end
+
+function TestStore:testPumpSkipsAnAlertRemovedBeforeItsTurn()
+    local doc = Store.Empty()
+    local keep = seedAlert(self, doc, "alpha", true)
+    local drop = seedAlert(self, doc, "beta", true)
+    saveSplit(self, doc)
+    local loaded = Store.ReadScopeTree("global")
+    local got = {}
+    Store.QueueAlertLoads("global", loaded, function(alert)
+        got[#got + 1] = alert.id
+    end)
+    Store.DeleteById(loaded, drop)
+
+    luaunit.assertEquals(Store.PumpAlertLoads(Store.LOADS_PER_TICK), 1)
+    luaunit.assertEquals(got, { keep })
+end
+
+function TestStore:testPumpNamesAnAlertWhoseKeyDoesNotDecode()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "alpha", true)
+    local bad = seedAlert(self, doc, "beta", true)
+    saveSplit(self, doc)
+    PersistentDB:SetString("scope_global_alert_" .. bad, "not-a-token")
+    local loaded = Store.ReadScopeTree("global")
+    local unread
+    Store.QueueAlertLoads("global", loaded, nil, function(names)
+        unread = names
+    end)
+    Store.PumpAlertLoads(10)
+    luaunit.assertEquals(unread, { "beta" })
 end
 
 -- Older/hand-built entries may omit `enabled`; a load treats a missing flag as enabled.

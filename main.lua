@@ -179,10 +179,28 @@ local function presentLoadNotices()
     end
 end
 
+--- Unread names are known only after that scope's graphs have been decoded.
+--- The shell presents them on open. If it is already open, present now.
+---@param names string[]|nil
+local function noteDeferredUnread(names)
+    if type(names) ~= "table" or #names == 0 then return end
+    queueLoadNotice(names, nil)
+    if mux ~= nil and mux:IsVisible() then
+        presentLoadNotices()
+    end
+end
+
 ---@param fail { reason: "size"|"failed"|nil, name: string|nil }|nil
 local function queueSaveFailure(fail)
     if fail == nil then return end
     loadNotices[#loadNotices + 1] = { kind = "save", reason = fail.reason, name = fail.name }
+end
+
+local function armLoadedAlert(list, doc, key, alert)
+    local entry = Store.FindById(doc, alert.id)
+    if entry == nil then return end
+    list[#list + 1] = alert
+    runtime:AddAlert(alert.id, alert.name, alert.graph, alert.enabled, key, entry)
 end
 
 runtime:SetBucketLoader(function(trackingId)
@@ -191,14 +209,19 @@ runtime:SetBucketLoader(function(trackingId)
     -- startup list did not see (the list failed, or they were not on disk
     -- yet) moves here. A failure uses the old document and tells the player.
     queueSaveFailure(Store.MigrateScope(key))
-    local playerDoc, unread, problem, restoredChar = Store.LoadScope(key)
+    local playerDoc, unread, problem, split = Store.ReadScopeTree(key)
     queueLoadNotice(unread, problem)
     presentLoadNotices()
-    for _, alert in ipairs(restoredChar) do
-        alert.entry = Store.FindById(playerDoc, alert.id)
+    local alerts = {}
+    charScope = { key = key, displayName = playerIdentity:DisplayName(), doc = playerDoc, alerts = alerts }
+    if split then
+        Store.QueueAlertLoads(key, playerDoc, function(alert)
+            armLoadedAlert(alerts, playerDoc, key, alert)
+        end, noteDeferredUnread, function()
+            return runtime.buckets[key] ~= nil
+        end)
     end
-    charScope = { key = key, displayName = playerIdentity:DisplayName(), doc = playerDoc, alerts = restoredChar }
-    return restoredChar
+    return {}
 end)
 
 -- List keys, then move global and every numeric character scope. A character
@@ -213,12 +236,13 @@ end
 -- queued here and shown when the shell opens. The legacy value is not written.
 queueSaveFailure(Presets.Migrate())
 
-local document, globalUnread, globalProblem, restored = Store.LoadScope("global")
+local document, globalUnread, globalProblem, globalSplit = Store.ReadScopeTree("global")
 queueLoadNotice(globalUnread, globalProblem)
-
-for _, alert in ipairs(restored) do
-    local entry = Store.FindById(document, alert.id)
-    runtime:AddAlert(alert.id, alert.name, alert.graph, alert.enabled, "global", entry)
+local restored = {}
+if globalSplit then
+    Store.QueueAlertLoads("global", document, function(alert)
+        armLoadedAlert(restored, document, "global", alert)
+    end, noteDeferredUnread)
 end
 
 local editor = Editor.new(registry, runtime)
@@ -347,6 +371,11 @@ end
 ---@param entryId integer
 local function navOpenAlert(scopeKey, entryId)
     local a = resolveAlert(scopeKey, entryId)
+    if a == nil then
+        -- Still queued. One graph in this click, then the row can open.
+        Store.RunQueuedAlert(scopeKey, entryId)
+        a = resolveAlert(scopeKey, entryId)
+    end
     if a == nil then return end
     local entry = Store.FindById(a.doc, entryId)
     -- A missing or unreadable alert key is not in the restored list, so this
@@ -415,6 +444,7 @@ edits = ScopeEdits.new({
     end,
     onSaveFailed = reportFailedSave,
 })
+edits:EnableBudget()
 
 -- The Scope module returns one result. This applies it. The module does not
 -- show, hide, or rename the Editor, and it does not call navBack.
@@ -618,6 +648,16 @@ manager = Manager.new({
     end,
 })
 
+-- A large import finishes across later ticks. The paste dialog stays up
+-- until this runs.
+edits.onDiskSettled = function(ok, report)
+    if ok then
+        manager:FinishImport(report)
+    else
+        manager:DismissDialogs()
+    end
+end
+
 mux = Shell.new({
     x = -math.floor(Theme.WINDOW_W / 2),
     y = -math.floor(Theme.WINDOW_H / 2),
@@ -692,6 +732,10 @@ persistNow = function()
 end
 
 local function onLogic()
+    -- Two restores, then two commits. A full drain here would cross the
+    -- client's one-second callback limit.
+    pcall(function() Store.PumpAlertLoads(Store.LOADS_PER_TICK) end)
+    pcall(function() edits:Pump() end)
     pcall(function() runtime:Update() end)
     -- A tracking revoke discards the character bucket. Leave the editor if it was bound there.
     if boundScope ~= nil and boundScope.key ~= "global" then
@@ -846,6 +890,7 @@ function api.Stop()
         pcall(function() runtime.objectMarkerCapture:Cancel() end)
     end
     HubLayers.Stop()
+    pcall(function() edits:Flush() end)
     pcall(persistNow)
     pcall(function() Event.Logic.Unsubscribe(Events.Logic) end)
     pcall(function() Event.Draw.Unsubscribe(Events.Draw) end)
@@ -938,6 +983,7 @@ print("Watchdog editor loaded")
 
 -- ADR-0008: Save here, but let the client destroy the UI tree.
 function PluginShutdown()
+    pcall(function() edits:Flush() end)
     pcall(persistNow)
     -- Unsubscribe only. Destroying the settings page here is the shutdown crash.
     HubLayers.Unbind()

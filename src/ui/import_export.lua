@@ -102,6 +102,46 @@ function ImportExport.mountImport(parent, opts)
     opts = opts or {}
     local field
     local maxLength = opts.maxLength or ImportExport.DEFAULT_MAX_LENGTH
+    local importAction
+    importAction = {
+        label = "Import",
+        variant = "positive",
+        onClick = function()
+            local text = opts.text or ""
+            pcall(function()
+                if field ~= nil and field.GetText ~= nil then
+                    text = field:GetText() or text
+                end
+            end)
+            if opts.onImport == nil then return true end
+            local okCall, ok, report = pcall(opts.onImport, text)
+            if not okCall then
+                ImportExport.noteTransfer("import", false, tostring(ok))
+                stackError(parent, "Could not import alerts", ok)
+                return false
+            end
+            if ok and type(report) == "table" and report.pending == true then
+                -- The click returns before the keys are committed. The
+                -- dialog stays until the logic ticks finish the batch.
+                Dialog.setActionDisabled(importAction, true)
+                if importAction.button ~= nil and importAction.button.SetText ~= nil then
+                    pcall(function() importAction.button:SetText("Saving...") end)
+                end
+                return false
+            end
+            if ok then
+                local detail = (type(report) == "table" and report.message) or "ok"
+                ImportExport.noteTransfer("import", true, detail)
+                if type(report) == "table" and report.hasChatNode == true and not ChatPermission.Granted() then
+                    ChatPermissionNotice.mount(parent, "This import includes a Game Message or Player Chat node.")
+                end
+                return true
+            end
+            ImportExport.noteTransfer("import", false, tostring(report))
+            stackError(parent, "Could not import alerts", report)
+            return false
+        end,
+    }
     return Dialog.mount(parent, {
         title = "Import alerts",
         width = Theme.MANAGER_IMPORT_EXPORT_W,
@@ -117,36 +157,7 @@ function ImportExport.mountImport(parent, opts)
         end,
         actions = {
             { label = "Cancel" },
-            {
-                label = "Import",
-                variant = "positive",
-                onClick = function()
-                    local text = opts.text or ""
-                    pcall(function()
-                        if field ~= nil and field.GetText ~= nil then
-                            text = field:GetText() or text
-                        end
-                    end)
-                    if opts.onImport == nil then return true end
-                    local okCall, ok, report = pcall(opts.onImport, text)
-                    if not okCall then
-                        ImportExport.noteTransfer("import", false, tostring(ok))
-                        stackError(parent, "Could not import alerts", ok)
-                        return false
-                    end
-                    if ok then
-                        local detail = (type(report) == "table" and report.message) or "ok"
-                        ImportExport.noteTransfer("import", true, detail)
-                        if type(report) == "table" and report.hasChatNode == true and not ChatPermission.Granted() then
-                            ChatPermissionNotice.mount(parent, "This import includes a Game Message or Player Chat node.")
-                        end
-                        return true
-                    end
-                    ImportExport.noteTransfer("import", false, tostring(report))
-                    stackError(parent, "Could not import alerts", report)
-                    return false
-                end,
-            },
+            importAction,
         },
     })
 end

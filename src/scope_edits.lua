@@ -27,11 +27,18 @@ local PresetCopy = require("src/preset_copy")
 ---@field registry LibNodeGraph.Registry|nil
 ---@field lookup (fun(scopeKey: string): Watchdog.Bucket|nil, string|nil, Watchdog.RestoredAlert[]|nil)|nil
 ---@field onSaveFailed fun()|nil
+---@field onDiskSettled fun(ok: boolean, report: table|nil)|nil
 ---@field _savedEncode string|nil
 ---@field _pendingAlerts table<string, integer[]>
 ---@field _sizeWarned boolean
+---@field _budget boolean
 local ScopeEdits = {}
 ScopeEdits.__index = ScopeEdits
+
+-- The client ends a Lua callback at 1000ms, and time inside SetString counts.
+-- Import, bulk delete, and a large move used to commit every key in that click.
+-- Two commits per tick stay under the second. Shutdown is the only full drain.
+ScopeEdits.WRITES_PER_TICK = 2
 
 local function leave()
     return { kind = "leave" }
@@ -107,6 +114,16 @@ function ScopeEdits.new(deps)
         -- The size dialog for the open alert. Not stored. Closing the alert
         -- or a successful save clears it, so the next oversize edit warns again.
         _sizeWarned = false,
+        -- Off in tests, so a save still finishes inside the call. main turns
+        -- it on. The queues below are the commits that would have blown the
+        -- one-second callback.
+        _budget = false,
+        _diskAlerts = {},
+        _diskAlertIds = {},
+        _diskScopes = {},
+        _diskDeletes = {},
+        _diskWaiters = {},
+        _diskError = nil,
     }, ScopeEdits)
 end
 
@@ -140,6 +157,197 @@ function ScopeEdits:_report(reason)
     end
 end
 
+function ScopeEdits:EnableBudget()
+    self._budget = true
+end
+
+function ScopeEdits:_diskPending()
+    return self._diskAlerts[1] ~= nil
+        or self._diskScopes[1] ~= nil
+        or self._diskDeletes[1] ~= nil
+end
+
+-- True while a batch still owns the disk, including the tick that only
+-- delivers the finished callback. Autosave must not commit on that tick.
+function ScopeEdits:DiskBusy()
+    return self._diskError ~= nil or self:_diskPending() or self._diskWaiters[1] ~= nil
+end
+
+---@param key string
+---@param id integer|nil
+---@param step fun(): boolean, string|nil
+function ScopeEdits:_addAlertStep(key, id, step)
+    local token = nil
+    if id ~= nil then
+        token = tostring(key) .. "\0" .. tostring(id)
+        if self._diskAlertIds[token] then return end
+        self._diskAlertIds[token] = true
+    end
+    self._diskAlerts[#self._diskAlerts + 1] = function()
+        if token ~= nil then self._diskAlertIds[token] = nil end
+        return step()
+    end
+end
+
+-- Latest tree wins. A scope already waiting keeps its place so a destination
+-- scope still lands before the source scope, and before any key delete.
+---@param key string
+---@param doc Watchdog.Bucket
+function ScopeEdits:_markScope(key, doc)
+    for _, item in ipairs(self._diskScopes) do
+        if item.key == key then
+            item.doc = doc
+            return
+        end
+    end
+    self._diskScopes[#self._diskScopes + 1] = { key = key, doc = doc }
+end
+
+---@param ok boolean
+---@param reason string|nil
+function ScopeEdits:_finishWaiters(ok, reason)
+    local waiters = self._diskWaiters
+    self._diskWaiters = {}
+    for _, fn in ipairs(waiters) do
+        fn(ok, reason)
+    end
+end
+
+function ScopeEdits:_failDisk(reason)
+    self._diskAlerts = {}
+    self._diskAlertIds = {}
+    self._diskScopes = {}
+    self._diskDeletes = {}
+    -- Snapshot the waiters that belong to this batch. A save that arrives
+    -- before the dialog tick must not be told this batch failed.
+    self._diskError = reason or "failed"
+    self._diskErrorWaiters = self._diskWaiters
+    self._diskWaiters = {}
+end
+
+-- Alerts, then scope trees, then deletes. A crash can leave an orphan key.
+-- It cannot leave a tree row whose key was already deleted, and it cannot
+-- leave a new row whose key was never written: the scope step runs only
+-- after the alert steps queued ahead of it.
+---@param opts { alerts: { key: string, id: integer|nil, run: fun(): boolean, string|nil }[], scopes: { key: string, doc: Watchdog.Bucket }[], deletes: (fun(): boolean)[], onDone: (fun(ok: boolean, reason: string|nil))? }
+---@return boolean ok
+---@return string|nil reason
+---@return boolean|string mode  # true when the scope write failed, "queued" when the tick budget took it
+function ScopeEdits:_commit(opts)
+    local total = #opts.alerts + #opts.scopes + #opts.deletes
+    local defer = self._budget == true and (self:DiskBusy() or total > ScopeEdits.WRITES_PER_TICK)
+    if defer then
+        for _, item in ipairs(opts.alerts) do
+            self:_addAlertStep(item.key, item.id, item.run)
+        end
+        for _, scope in ipairs(opts.scopes) do
+            self:_markScope(scope.key, scope.doc)
+        end
+        for _, step in ipairs(opts.deletes) do
+            self._diskDeletes[#self._diskDeletes + 1] = step
+        end
+        if opts.onDone ~= nil then
+            self._diskWaiters[#self._diskWaiters + 1] = opts.onDone
+        end
+        return true, nil, "queued"
+    end
+    for _, item in ipairs(opts.alerts) do
+        local ok, reason = item.run()
+        if not ok then return false, reason, false end
+    end
+    for _, scope in ipairs(opts.scopes) do
+        local ok, reason = self.store.SaveScope(scope.key, scope.doc)
+        if not ok then return false, reason, true end
+        self._pendingAlerts[scope.key] = nil
+    end
+    for _, step in ipairs(opts.deletes) do
+        step()
+    end
+    return true, nil, false
+end
+
+function ScopeEdits:_runOneDiskStep()
+    local step = table.remove(self._diskAlerts, 1)
+    if step ~= nil then
+        local ok, reason = step()
+        if not ok then
+            self:_failDisk(reason)
+            return false
+        end
+        return true
+    end
+    local scope = table.remove(self._diskScopes, 1)
+    if scope ~= nil then
+        local ok, reason = self.store.SaveScope(scope.key, scope.doc)
+        if not ok then
+            self:_failDisk(reason)
+            return false
+        end
+        self._pendingAlerts[scope.key] = nil
+        return true
+    end
+    local deleteStep = table.remove(self._diskDeletes, 1)
+    if deleteStep ~= nil then
+        deleteStep()
+        return true
+    end
+    return false
+end
+
+-- A few commits, then return. The callback that finishes a batch does no
+-- sqlite of its own; the dialog and the manager rebuild land on the next tick.
+function ScopeEdits:Pump()
+    if self._diskError ~= nil then
+        local reason = self._diskError
+        local waiters = self._diskErrorWaiters or {}
+        self._diskError = nil
+        self._diskErrorWaiters = nil
+        for _, fn in ipairs(waiters) do
+            fn(false, reason)
+        end
+        return
+    end
+    if not self:_diskPending() then
+        if self._diskWaiters[1] ~= nil then
+            self:_finishWaiters(true)
+        end
+        return
+    end
+    local wrote = 0
+    while wrote < ScopeEdits.WRITES_PER_TICK and self:_diskPending() do
+        if not self:_runOneDiskStep() then return end
+        wrote = wrote + 1
+    end
+end
+
+-- Process exit. The one-second hook can still fire if a lot is queued; the
+-- caller pcalls this. Waiters are dropped so shutdown does not rebuild UI.
+function ScopeEdits:Flush()
+    local guard = 0
+    while self:_diskPending() and guard < 100000 do
+        guard = guard + 1
+        if not self:_runOneDiskStep() then break end
+    end
+    self._diskWaiters = {}
+    self._diskErrorWaiters = nil
+    self._diskError = nil
+    self._diskAlertIds = {}
+end
+
+-- The open alert changed while a batch owns the disk. The step reads the
+-- entry when it runs, so an edit that lands before that step is the one saved.
+---@param key string
+---@param alertId integer
+function ScopeEdits:_enqueueAlertRewrite(key, alertId)
+    self:_addAlertStep(key, alertId, function()
+        local doc = self:_bucket(key)
+        if doc == nil then return true end
+        local pending = self.store.FindById(doc, alertId)
+        if pending == nil or pending.kind ~= "alert" then return true end
+        return self.store.SaveAlert(key, pending)
+    end)
+end
+
 -- A scope already on the new keys writes each changed alert, then the tree.
 -- A scope still on the legacy document writes every alert, then the tree, and
 -- does not write the legacy key. An unreadable scope is the caller's job to
@@ -151,8 +359,10 @@ end
 ---@param key string
 ---@param doc Watchdog.Bucket
 ---@param entries Watchdog.Entry[]
+---@param onQueuedDone fun(ok: boolean, reason: string|nil)|nil
 ---@return boolean
-function ScopeEdits:_saveCreated(key, doc, entries)
+---@return string|nil mode
+function ScopeEdits:_saveCreated(key, doc, entries, onQueuedDone)
     if self.store.ScopeStorage(key) ~= "split" then
         return self:_save(key, doc)
     end
@@ -166,7 +376,8 @@ function ScopeEdits:_saveCreated(key, doc, entries)
         end
     end
     self._pendingAlerts[key] = ids
-    local ok, reason = self:_writePending(key, doc, nil)
+    local ok, reason, _, queued = self:_writePending(key, doc, nil, onQueuedDone)
+    if queued then return true, "queued" end
     if not ok then self:_report(reason) end
     return ok
 end
@@ -178,34 +389,142 @@ end
 ---@param key string
 ---@param doc Watchdog.Bucket
 ---@param entry Watchdog.Entry|nil
+---@param onQueuedDone fun(ok: boolean, reason: string|nil)|nil
 ---@return boolean ok
 ---@return "size"|"failed"|nil reason
 ---@return boolean treeFailed
-function ScopeEdits:_writePending(key, doc, entry)
+---@return boolean queued
+function ScopeEdits:_writePending(key, doc, entry, onQueuedDone)
     local ids = self._pendingAlerts[key]
     if ids == nil then
         if entry == nil then return true end
         local ok, reason = self.store.SaveEditedAlert(key, doc, entry)
-        return ok == true, reason, false
+        return ok == true, reason, false, false
     end
+    local alerts = {}
     local wrote = {}
     if entry ~= nil then
-        local ok, reason = self.store.SaveAlert(key, entry)
-        if not ok then return false, reason, false end
-        wrote[entry.id] = true
+        local alertId = entry.id
+        alerts[#alerts + 1] = {
+            key = key,
+            id = alertId,
+            run = function()
+                local pending = self.store.FindById(doc, alertId)
+                if pending == nil or pending.kind ~= "alert" then return true end
+                return self.store.SaveAlert(key, pending)
+            end,
+        }
+        wrote[alertId] = true
     end
     for _, id in ipairs(ids) do
         if not wrote[id] then
-            local pending = self.store.FindById(doc, id)
-            if pending ~= nil and pending.kind == "alert" then
-                local ok, reason = self.store.SaveAlert(key, pending)
-                if not ok then return false, reason, false end
-            end
+            local alertId = id
+            alerts[#alerts + 1] = {
+                key = key,
+                id = alertId,
+                run = function()
+                    local pending = self.store.FindById(doc, alertId)
+                    if pending == nil or pending.kind ~= "alert" then return true end
+                    return self.store.SaveAlert(key, pending)
+                end,
+            }
         end
     end
-    local ok, reason = self.store.SaveScope(key, doc)
-    if ok then self._pendingAlerts[key] = nil end
-    return ok == true, reason, ok ~= true
+    local ok, reason, mode = self:_commit({
+        alerts = alerts,
+        scopes = { { key = key, doc = doc } },
+        deletes = {},
+        onDone = onQueuedDone,
+    })
+    if mode == "queued" then return true, nil, false, true end
+    if not ok then return false, reason, mode == true, false end
+    return true, nil, false, false
+end
+
+-- Tree first, then each alert key. A queued batch reports from the tick that
+-- finishes it. A split scope with a handful of keys still saves in the call.
+---@param key string
+---@param doc Watchdog.Bucket
+---@param ids integer[]
+---@return boolean
+function ScopeEdits:_removeStored(key, doc, ids)
+    if self.store.ScopeStorage(key) ~= "split" then
+        local ok, reason = self.store.RemoveAlerts(key, doc, ids)
+        if not ok then self:_report(reason) end
+        return ok == true
+    end
+    local deletes = {}
+    for _, id in ipairs(ids or {}) do
+        local alertId = id
+        deletes[#deletes + 1] = function()
+            self.store.DeleteAlertKey(key, alertId)
+            return true
+        end
+    end
+    local ok, reason, mode = self:_commit({
+        alerts = {},
+        scopes = { { key = key, doc = doc } },
+        deletes = deletes,
+        onDone = function(done, why)
+            if not done then self:_report(why) end
+        end,
+    })
+    if mode == "queued" then return true end
+    if not ok then self:_report(reason) end
+    return ok == true
+end
+
+-- Destination alert keys, then the destination tree, then the source tree,
+-- then each source key. A legacy side stays one PersistScope call, in this
+-- call. Both sides split, and more than two commits, wait for later ticks.
+---@param srcKey string
+---@param srcDoc Watchdog.Bucket
+---@param destKey string
+---@param destDoc Watchdog.Bucket
+---@param destEntries Watchdog.Entry[]
+---@param srcIds integer[]
+---@return boolean
+function ScopeEdits:_transferStored(srcKey, srcDoc, destKey, destDoc, destEntries, srcIds)
+    if self.store.ScopeStorage(destKey) ~= "split" or self.store.ScopeStorage(srcKey) ~= "split" then
+        local ok, reason = self.store.TransferAlerts(srcKey, srcDoc, destKey, destDoc, destEntries, srcIds)
+        if not ok then self:_report(reason) end
+        return ok == true
+    end
+    local alerts = {}
+    for _, entry in ipairs(destEntries or {}) do
+        local alertId = entry.id
+        alerts[#alerts + 1] = {
+            key = destKey,
+            id = alertId,
+            run = function()
+                local pending = self.store.FindById(destDoc, alertId)
+                if pending == nil or pending.kind ~= "alert" then return true end
+                return self.store.SaveAlert(destKey, pending)
+            end,
+        }
+    end
+    local deletes = {}
+    for _, id in ipairs(srcIds or {}) do
+        local alertId = id
+        deletes[#deletes + 1] = function()
+            self.store.DeleteAlertKey(srcKey, alertId)
+            return true
+        end
+    end
+    local ok, reason, mode = self:_commit({
+        alerts = alerts,
+        scopes = {
+            { key = destKey, doc = destDoc },
+            { key = srcKey, doc = srcDoc },
+        },
+        deletes = deletes,
+        onDone = function(done, why)
+            if not done then self:_report(why) end
+        end,
+    })
+    if mode == "queued" then return true end
+    if not ok then self:_report(reason) end
+    return ok == true
 end
 
 -- Flips one Entry. A disabled Group does not flip child alert.enabled; firing
@@ -298,8 +617,7 @@ function ScopeEdits:Delete(scopeKey, id, open)
     if closing then self:_flushOpen(open) end
     self.store.DeleteById(doc, id)
     -- Tree first. The alert keys are deleted only after that write succeeds.
-    local saved, reason = self.store.RemoveAlerts(key, doc, alertIds)
-    if not saved then self:_report(reason) end
+    self:_removeStored(key, doc, alertIds)
     for _, alertId in ipairs(alertIds) do
         self.runtime:ReleaseAlertVisuals(alertId, key)
         self.runtime:RemoveAlert(alertId, key)
@@ -384,12 +702,19 @@ function ScopeEdits:Autosave(scopeKey, alertId, graph, layout)
         self._sizeWarned = false
         return leave()
     end
+    if self:DiskBusy() then
+        -- A batch already owns the disk. The queued step reads the entry
+        -- when it runs, so this edit is what gets stored.
+        self:_enqueueAlertRewrite(key, alertId)
+        return leave()
+    end
     local entry = self.store.FindById(doc, alertId)
-    local ok, reason, treeFailed
+    local ok, reason, treeFailed, queued
     if self._pendingAlerts[key] ~= nil and self.store.ScopeStorage(key) == "split" then
         -- The create or import stored the alert key and then failed the tree.
         -- This save writes that key again, then the tree that names it.
-        ok, reason, treeFailed = self:_writePending(key, doc, entry)
+        ok, reason, treeFailed, queued = self:_writePending(key, doc, entry)
+        if queued then return leave() end
     else
         ok, reason = self.store.SaveEditedAlert(key, doc, entry)
         if ok then self._pendingAlerts[key] = nil end
@@ -497,8 +822,7 @@ function ScopeEdits:BulkDelete(scopeKey, ids, open)
             if list ~= nil then purgeAlertList(list, alertIds) end
         end
     end
-    local saved, reason = self.store.RemoveAlerts(key, doc, removed)
-    if not saved then self:_report(reason) end
+    self:_removeStored(key, doc, removed)
     if closing then return { kind = "close" } end
     return leave()
 end
@@ -596,9 +920,7 @@ function ScopeEdits:BulkMove(scopeKey, destScopeKey, ids, open)
     -- then the source keys. A failed write does not delete a graph the source
     -- tree still names.
     if movedAny then
-        local saved, reason = self.store.TransferAlerts(
-            srcKey, srcDoc, destKey, destDoc, destEntries, sourceIds)
-        if not saved then self:_report(reason) end
+        self:_transferStored(srcKey, srcDoc, destKey, destDoc, destEntries, sourceIds)
     end
     if closing then return { kind = "close" } end
     return leave()
@@ -654,17 +976,32 @@ function ScopeEdits:ImportJson(scopeKey, text)
             newLeaves[#newLeaves + 1] = leaf
         end
     end
-    local saved = self:_saveCreated(key, doc, newLeaves)
+    local function arm()
+        for _, alert in ipairs(report.live or {}) do
+            if list ~= nil then
+                list[#list + 1] = alert
+            end
+            self.runtime:AddAlert(alert.id, alert.name, alert.graph, alert.enabled ~= false, key, self.store.FindById(doc, alert.id))
+        end
+    end
+    local saved, mode = self:_saveCreated(key, doc, newLeaves, function(savedOk, reason)
+        if not savedOk then
+            if self.onDiskSettled ~= nil then self.onDiskSettled(false) end
+            self:_report(reason)
+            return
+        end
+        arm()
+        if self.onDiskSettled ~= nil then self.onDiskSettled(true, report) end
+    end)
+    if mode == "queued" then
+        report.pending = true
+        return leave(), true, report
+    end
     if not saved then
         return leave(), false, "Could not save the import."
     end
     -- Import already deserialized. Arm the graphs it returned.
-    for _, alert in ipairs(report.live or {}) do
-        if list ~= nil then
-            list[#list + 1] = alert
-        end
-        self.runtime:AddAlert(alert.id, alert.name, alert.graph, alert.enabled ~= false, key, self.store.FindById(doc, alert.id))
-    end
+    arm()
     return leave(), true, report
 end
 

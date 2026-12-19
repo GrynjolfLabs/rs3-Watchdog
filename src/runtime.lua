@@ -35,8 +35,15 @@ local Util = require("src/util")
 ---@field SaveEnabled (fun(bucketKey: string, id: integer, enabled: boolean): boolean)|nil
 ---@field SetEnabled (fun(id: integer, enabled: boolean))|nil
 
+---@class Watchdog.RuntimeBucket
+---@field key string
+---@field armed boolean
+---@field resident boolean
+---@field displayName string|nil
+
 ---@class Watchdog.Runtime
 ---@field alerts Watchdog.RuntimeAlert[]
+---@field buckets table<string, Watchdog.RuntimeBucket>
 ---@field effects any|nil                                  # EffectRegistry (effects.lua)
 ---@field infobox any|nil                                  # InfoBox Area (ui/infobox.lua)
 ---@field screenMarkerCapture any|nil                      # ui/screen_marker_capture.lua

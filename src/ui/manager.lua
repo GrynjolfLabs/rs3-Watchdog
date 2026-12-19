@@ -16,6 +16,8 @@ local Dialog = require("src/ui/dialog")
 local PrimaryButton = require("src/ui/primary_button")
 local Confirm = require("src/ui/confirm")
 local ImportExport = require("src/ui/import_export")
+local ChatPermission = require("src/nodes/chat_permission")
+local ChatPermissionNotice = require("src/ui/chat_permission_notice")
 
 local DELETE_CONFIRM_TITLE = "CONFIRM DELETE"
 local DELETE_CONFIRM_LABEL = "DELETE"
@@ -581,6 +583,9 @@ function Manager:OpenImport()
             end)
             if not okCall then return false, ok end
             if not ok then return false, report end
+            if type(report) == "table" and report.pending == true then
+                return true, report
+            end
             bumpMutate(self)
             self:_rebuild()
             return true, report
@@ -598,6 +603,23 @@ end
 
 function Manager:DismissDialogs()
     Dialog.dismissAll(self:_dialogParent())
+end
+
+-- The import click returned before the keys were committed. The logic tick
+-- that finishes the batch lands here: close the paste dialog, then show the list.
+---@param report table|nil
+function Manager:FinishImport(report)
+    self:DismissDialogs()
+    bumpMutate(self)
+    self:_rebuild()
+    local detail = (type(report) == "table" and report.message) or "ok"
+    ImportExport.noteTransfer("import", true, detail)
+    if type(report) == "table" and report.hasChatNode == true and not ChatPermission.Granted() then
+        local parent = self:_dialogParent()
+        if parent ~= nil then
+            ChatPermissionNotice.mount(parent, "This import includes a Game Message or Player Chat node.")
+        end
+    end
 end
 
 --- Rebuild signature ----------------------------------------------------------------------

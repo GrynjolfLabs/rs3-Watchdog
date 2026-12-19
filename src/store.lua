@@ -827,7 +827,9 @@ function writeToken(storageKey, payload)
     end
     local compressed, token = pcall(Compress.compress, json)
     if not compressed or type(token) ~= "string" then
-        if log ~= nil then log("Watchdog: failed to save bucket '" .. storageKey .. "'") end
+        if log ~= nil then
+            log("Watchdog: failed to save bucket '" .. storageKey .. "': " .. tostring(token))
+        end
         return false, "failed"
     end
     if #token > STORED_TOKEN_CAP then
@@ -835,9 +837,14 @@ function writeToken(storageKey, payload)
         return false, "size"
     end
     -- False, nil, and a throw leave the previous bytes. A true return is the save.
+    -- The log keeps the throw text or the false return, so a timeout and a
+    -- stuck INSERT are not the same line.
     local ok, stored = pcall(function() return PersistentDB:SetString(storageKey, token) end)
     if not ok or stored ~= true then
-        if log ~= nil then log("Watchdog: failed to save bucket '" .. storageKey .. "'") end
+        if log ~= nil then
+            local why = ok and ("SetString returned " .. tostring(stored)) or tostring(stored)
+            log("Watchdog: failed to save bucket '" .. storageKey .. "': " .. why)
+        end
         return false, "failed"
     end
     return true
@@ -925,11 +932,22 @@ local function deleteStoredAlert(identity, id)
     local ok, deleted = pcall(function() return PersistentDB:Delete(key) end)
     if not ok or deleted ~= true then
         if log ~= nil then
-            log("Watchdog: failed to delete alert key '" .. key .. "'")
+            local why = ok and ("Delete returned " .. tostring(deleted)) or tostring(deleted)
+            log("Watchdog: failed to delete alert key '" .. key .. "': " .. why)
         end
         return false
     end
     blockedSet()[key] = nil
+    return true
+end
+
+-- The queue in ScopeEdits deletes one key per step. A failed delete leaves
+-- the key and still counts as finished: the tree write already dropped the row.
+---@param identity string
+---@param id integer
+---@return boolean
+function Store.DeleteAlertKey(identity, id)
+    deleteStoredAlert(identity, id)
     return true
 end
 
@@ -1082,20 +1100,102 @@ function Store.ScopeStorage(identity)
     return "absent"
 end
 
+-- Decoding every alert graph in the plugin script can cross the client's
+-- 1000ms callback limit. The tree is one token. Graphs wait for logic ticks.
+Store.LOADS_PER_TICK = 2
+
+local loadQueue = {}
+
+---@param entries Watchdog.Entry[]|nil
+---@param names string[]
+local function collectUnread(entries, names)
+    for _, entry in ipairs(entries or {}) do
+        if type(entry) == "table" and entry.kind == "alert" and type(entry.graph) ~= "table" then
+            names[#names + 1] = entry.name or "Alert"
+        elseif type(entry) == "table" and entry.children ~= nil then
+            collectUnread(entry.children, names)
+        end
+    end
+end
+
+---@param identity string
+---@param entry Watchdog.Entry
+---@return Watchdog.RestoredAlert|nil alert
+---@return string|nil unreadName
+local function restoreQueuedAlert(identity, entry)
+    attachAlertGraphs(identity, { entry })
+    local restored = {}
+    migrateSavedGraphs({ entry }, identity, restored)
+    if type(entry.graph) ~= "table" then
+        return nil, entry.name or "Alert"
+    end
+    return restored[1], nil
+end
+
+---@param job table
+---@param alert Watchdog.RestoredAlert|nil
+---@param unreadName string|nil
+local function finishLoadJob(job, alert, unreadName)
+    local batch = job.batch
+    batch.left = batch.left - 1
+    if unreadName ~= nil then
+        batch.unread[#batch.unread + 1] = unreadName
+    end
+    if alert ~= nil and job.onOne ~= nil then
+        job.onOne(alert)
+    end
+    if batch.left == 0 and batch.onDone ~= nil then
+        batch.onDone(batch.unread)
+    end
+end
+
+---@param job table
+---@return boolean armed
+---@return boolean skipped
+local function runLoadJob(job)
+    if job.alive ~= nil and not job.alive() then
+        finishLoadJob(job, nil, nil)
+        return false, true
+    end
+    local alert, unreadName = restoreQueuedAlert(job.identity, job.entry)
+    finishLoadJob(job, alert, unreadName)
+    return alert ~= nil, false
+end
+
+---@param identity string
+local function cancelLoadIdentity(identity)
+    local kept = {}
+    local dropped = {}
+    for _, job in ipairs(loadQueue) do
+        if job.identity == identity then
+            dropped[#dropped + 1] = job
+        else
+            kept[#kept + 1] = job
+        end
+    end
+    loadQueue = kept
+    for _, job in ipairs(dropped) do
+        finishLoadJob(job, nil, nil)
+    end
+end
+
+--- Tree only. The fourth value is true when alert graphs are still on their
+--- own keys. `LoadScope` restores those immediately. The client load queues
+--- them and pumps two per logic tick.
 ---@param identity string
 ---@return Watchdog.Bucket doc
 ---@return string[]|nil unreadNames
 ---@return "unreadable"|nil problem
----@return Watchdog.RestoredAlert[] restored  # live graphs from this load, in tree order
-function Store.LoadScope(identity)
-    if PersistentDB == nil then return Store.Empty(), nil, nil, {} end
+---@return boolean split
+function Store.ReadScopeTree(identity)
+    if PersistentDB == nil then return Store.Empty(), nil, nil, false end
     local key = scopeStorageKey(identity)
-    if key == nil then return Store.Empty(), nil, nil, {} end
+    if key == nil then return Store.Empty(), nil, nil, false end
     local text
     local got = pcall(function() text = PersistentDB:GetString(key) end)
     if not got then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable", {}
+        return Store.Empty(), nil, "unreadable", false
     end
     if type(text) ~= "string" or text == "" then
         if legacyIdentity(identity) then
@@ -1121,47 +1221,147 @@ function Store.LoadScope(identity)
                 end
                 disarm(doc.entries)
                 if #unread > 0 then
-                    return doc, unread, nil, {}
+                    return doc, unread, nil, false
                 end
             end
-            return doc, nil, nil, {}
+            return doc, nil, nil, false
         end
-        return Store.Empty(), nil, nil, {}
+        return Store.Empty(), nil, nil, false
     end
     local payload = decodeToken(text)
     if payload == nil or type(payload.entries) ~= "table" then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable", {}
+        return Store.Empty(), nil, "unreadable", false
     end
     local relation = DocIntegers.classify(payload.version, SCOPE_DOC_VERSION)
     if relation == "above" or relation == "missing" then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable", {}
+        return Store.Empty(), nil, "unreadable", false
     end
-    -- Stamp before attach clears graphs on the same tables. The write is the
-    -- integer only. Entries are already the ones that were on disk.
+    -- Stamp before a later attach clears graphs on the same tables. The write
+    -- is the integer only. Entries are already the ones that were on disk.
     if relation == "below" then
         payload.version = SCOPE_DOC_VERSION
         writeToken(key, payload)
     end
-    attachAlertGraphs(identity, payload.entries)
     stripEntryNames(payload.entries)
+    -- Not part of this document. The legacy migration is what copies it.
+    payload.infoboxAnchor = nil
+    return payload, nil, nil, true
+end
+
+---@param identity string
+---@return Watchdog.Bucket doc
+---@return string[]|nil unreadNames
+---@return "unreadable"|nil problem
+---@return Watchdog.RestoredAlert[] restored  # live graphs from this load, in tree order
+function Store.LoadScope(identity)
+    local doc, unread, problem, split = Store.ReadScopeTree(identity)
+    if not split then
+        return doc, unread, problem, {}
+    end
+    attachAlertGraphs(identity, doc.entries)
     local restored = {}
-    migrateSavedGraphs(payload.entries, identity, restored)
-    local unread = {}
-    local function collectUnread(entries)
+    migrateSavedGraphs(doc.entries, identity, restored)
+    local names = {}
+    collectUnread(doc.entries, names)
+    return doc, names, nil, restored
+end
+
+--- Queue one restore per alert leaf. A character queue replaces any other
+--- character still waiting. An alert removed from `doc` before its turn is
+--- skipped. `onDone` receives the names that decoded as unreadable.
+---@param identity string
+---@param doc Watchdog.Bucket
+---@param onOne (fun(alert: Watchdog.RestoredAlert))|nil
+---@param onDone (fun(unread: string[]))|nil
+---@param alive (fun(): boolean)|nil
+function Store.QueueAlertLoads(identity, doc, onOne, onDone, alive)
+    if identity ~= "global" then
+        local seen = {}
+        for _, job in ipairs(loadQueue) do
+            if job.identity ~= "global" then
+                seen[job.identity] = true
+            end
+        end
+        for id in pairs(seen) do
+            cancelLoadIdentity(id)
+        end
+    end
+    local jobs = {}
+    local function walk(entries)
         for _, entry in ipairs(entries or {}) do
-            if type(entry) == "table" and entry.kind == "alert" and type(entry.graph) ~= "table" then
-                unread[#unread + 1] = entry.name or "Alert"
+            if type(entry) == "table" and entry.kind == "alert" then
+                jobs[#jobs + 1] = entry
             elseif type(entry) == "table" and entry.children ~= nil then
-                collectUnread(entry.children)
+                walk(entry.children)
             end
         end
     end
-    collectUnread(payload.entries)
-    -- Not part of this document. The legacy migration is what copies it.
-    payload.infoboxAnchor = nil
-    return payload, unread, nil, restored
+    walk(doc.entries)
+    if #jobs == 0 then
+        if onDone ~= nil then onDone({}) end
+        return
+    end
+    local batch = { left = #jobs, unread = {}, onDone = onDone }
+    for _, entry in ipairs(jobs) do
+        loadQueue[#loadQueue + 1] = {
+            identity = identity,
+            entry = entry,
+            onOne = onOne,
+            batch = batch,
+            alive = function()
+                if alive ~= nil and not alive() then return false end
+                return Store.FindById(doc, entry.id) ~= nil
+            end,
+        }
+    end
+end
+
+--- Restore up to `limit` queued graphs. A skipped alert (gone, or its scope
+--- discarded) does not use a slot. Returns how many graphs were decoded.
+---@param limit integer|nil
+---@return integer
+function Store.PumpAlertLoads(limit)
+    local cap = limit or Store.LOADS_PER_TICK
+    local decoded = 0
+    while decoded < cap and loadQueue[1] ~= nil do
+        local job = table.remove(loadQueue, 1)
+        local _, skipped = runLoadJob(job)
+        if not skipped then
+            decoded = decoded + 1
+        end
+    end
+    return decoded
+end
+
+--- Decode one queued alert now. A click uses this so that row opens without
+--- waiting for its turn. One graph stays inside the click's second.
+---@param identity string
+---@param id integer
+---@return boolean armed
+function Store.RunQueuedAlert(identity, id)
+    for i, job in ipairs(loadQueue) do
+        if job.identity == identity and job.entry.id == id then
+            table.remove(loadQueue, i)
+            return runLoadJob(job)
+        end
+    end
+    return false
+end
+
+--- Drop queued restores without decoding them. Tests use this between cases.
+---@param identity string|nil
+function Store.CancelAlertLoads(identity)
+    if identity == nil then
+        local jobs = loadQueue
+        loadQueue = {}
+        for _, job in ipairs(jobs) do
+            finishLoadJob(job, nil, nil)
+        end
+        return
+    end
+    cancelLoadIdentity(identity)
 end
 
 -- The new key is absent, so this scope still lives on the legacy document.
