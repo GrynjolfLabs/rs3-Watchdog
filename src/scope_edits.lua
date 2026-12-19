@@ -32,6 +32,8 @@ local PresetCopy = require("src/preset_copy")
 ---@field _pendingAlerts table<string, integer[]>
 ---@field _sizeWarned boolean
 ---@field _budget boolean
+---@field _diskQueued integer
+---@field _diskFinished integer
 local ScopeEdits = {}
 ScopeEdits.__index = ScopeEdits
 
@@ -124,6 +126,10 @@ function ScopeEdits.new(deps)
         _diskDeletes = {},
         _diskWaiters = {},
         _diskError = nil,
+        -- Steps added to the current disk batch, and how many of those ran.
+        -- The import dialog reads these while the queue drains.
+        _diskQueued = 0,
+        _diskFinished = 0,
     }, ScopeEdits)
 end
 
@@ -173,6 +179,22 @@ function ScopeEdits:DiskBusy()
     return self._diskError ~= nil or self:_diskPending() or self._diskWaiters[1] ~= nil
 end
 
+function ScopeEdits:_resetDiskProgress()
+    self._diskQueued = 0
+    self._diskFinished = 0
+end
+
+function ScopeEdits:_noteDiskQueued()
+    self._diskQueued = self._diskQueued + 1
+end
+
+-- Idle is 0, 0. The import dialog reads this while the queue drains.
+---@return integer done
+---@return integer total
+function ScopeEdits:DiskProgress()
+    return self._diskFinished, self._diskQueued
+end
+
 ---@param key string
 ---@param id integer|nil
 ---@param step fun(): boolean, string|nil
@@ -187,6 +209,7 @@ function ScopeEdits:_addAlertStep(key, id, step)
         if token ~= nil then self._diskAlertIds[token] = nil end
         return step()
     end
+    self:_noteDiskQueued()
 end
 
 -- Latest tree wins. A scope already waiting keeps its place so a destination
@@ -201,6 +224,7 @@ function ScopeEdits:_markScope(key, doc)
         end
     end
     self._diskScopes[#self._diskScopes + 1] = { key = key, doc = doc }
+    self:_noteDiskQueued()
 end
 
 ---@param ok boolean
@@ -208,6 +232,7 @@ end
 function ScopeEdits:_finishWaiters(ok, reason)
     local waiters = self._diskWaiters
     self._diskWaiters = {}
+    self:_resetDiskProgress()
     for _, fn in ipairs(waiters) do
         fn(ok, reason)
     end
@@ -245,6 +270,7 @@ function ScopeEdits:_commit(opts)
         end
         for _, step in ipairs(opts.deletes) do
             self._diskDeletes[#self._diskDeletes + 1] = step
+            self:_noteDiskQueued()
         end
         if opts.onDone ~= nil then
             self._diskWaiters[#self._diskWaiters + 1] = opts.onDone
@@ -274,6 +300,7 @@ function ScopeEdits:_runOneDiskStep()
             self:_failDisk(reason)
             return false
         end
+        self._diskFinished = self._diskFinished + 1
         return true
     end
     local scope = table.remove(self._diskScopes, 1)
@@ -284,11 +311,13 @@ function ScopeEdits:_runOneDiskStep()
             return false
         end
         self._pendingAlerts[scope.key] = nil
+        self._diskFinished = self._diskFinished + 1
         return true
     end
     local deleteStep = table.remove(self._diskDeletes, 1)
     if deleteStep ~= nil then
         deleteStep()
+        self._diskFinished = self._diskFinished + 1
         return true
     end
     return false
@@ -302,6 +331,7 @@ function ScopeEdits:Pump()
         local waiters = self._diskErrorWaiters or {}
         self._diskError = nil
         self._diskErrorWaiters = nil
+        self:_resetDiskProgress()
         for _, fn in ipairs(waiters) do
             fn(false, reason)
         end
@@ -310,6 +340,8 @@ function ScopeEdits:Pump()
     if not self:_diskPending() then
         if self._diskWaiters[1] ~= nil then
             self:_finishWaiters(true)
+        else
+            self:_resetDiskProgress()
         end
         return
     end
@@ -332,6 +364,7 @@ function ScopeEdits:Flush()
     self._diskErrorWaiters = nil
     self._diskError = nil
     self._diskAlertIds = {}
+    self:_resetDiskProgress()
 end
 
 -- The open alert changed while a batch owns the disk. The step reads the

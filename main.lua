@@ -642,6 +642,9 @@ manager = Manager.new({
         applyEditor(result)
         return ok, report
     end,
+    onImportProgress = function()
+        return edits:DiskProgress()
+    end,
     -- Parent dialogs to the shell so reload destroys them too.
     windowParent = function()
         return mux ~= nil and mux.rootLayer or nil
@@ -736,6 +739,7 @@ local function onLogic()
     -- client's one-second callback limit.
     pcall(function() Store.PumpAlertLoads(Store.LOADS_PER_TICK) end)
     pcall(function() edits:Pump() end)
+    pcall(function() manager:RefreshImportProgress() end)
     pcall(function() runtime:Update() end)
     -- A tracking revoke discards the character bucket. Leave the editor if it was bound there.
     if boundScope ~= nil and boundScope.key ~= "global" then

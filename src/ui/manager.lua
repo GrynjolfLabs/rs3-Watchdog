@@ -61,6 +61,7 @@ Manager.__index = Manager
 ---@field onBulkMove fun(scopeKey: string, destScopeKey: string, ids: integer[])|nil
 ---@field onExportEntries fun(scopeKey: string, ids: integer[]|nil): boolean, string  # nil ids = whole scope; err or json
 ---@field onImportJson fun(scopeKey: string, text: string): boolean, Watchdog.ImportReport|string
+---@field onImportProgress (fun(): integer, integer)|nil  # done, total while a queued import saves
 ---@field windowParent fun(): any|nil  # parent Layer for Dialogs (mux.rootLayer - plugin-owned)
 
 ---@param opts Watchdog.ManagerOpts|nil
@@ -81,6 +82,7 @@ function Manager.new(opts)
         onBulkMove = opts and opts.onBulkMove,
         onExportEntries = opts and opts.onExportEntries,
         onImportJson = opts and opts.onImportJson,
+        onImportProgress = opts and opts.onImportProgress,
         windowParent = opts and opts.windowParent,
         activeScope = nil,          -- nil ⇒ first scope (Global)
         moveMode = false,
@@ -590,7 +592,12 @@ function Manager:OpenImport()
             self:_rebuild()
             return true, report
         end,
+        progress = self.onImportProgress,
     })
+end
+
+function Manager:RefreshImportProgress()
+    ImportExport.refreshProgress()
 end
 
 ---@return any|nil
@@ -603,6 +610,7 @@ end
 
 function Manager:DismissDialogs()
     Dialog.dismissAll(self:_dialogParent())
+    ImportExport.clearProgress()
 end
 
 -- The import click returned before the keys were committed. The logic tick

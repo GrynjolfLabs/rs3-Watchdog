@@ -1226,6 +1226,9 @@ function TestScopeEdits:testBudgetSpreadsALargeImportAcrossPumps()
     local openAlert = self.runtime.alerts[1]
     self.edits:Autosave("global", openAlert.id, openAlert.graph, {})
     luaunit.assertEquals(writes, 0)
+    local done, total = self.edits:DiskProgress()
+    luaunit.assertEquals(done, 0)
+    luaunit.assertTrue(total > 2)
 
     local pumps = 0
     while settled == nil and pumps < 8 do
@@ -1234,10 +1237,19 @@ function TestScopeEdits:testBudgetSpreadsALargeImportAcrossPumps()
         if writes > at then
             luaunit.assertTrue((writes - at) <= ScopeEdits.WRITES_PER_TICK)
         end
+        local pumpedDone, pumpedTotal = self.edits:DiskProgress()
+        if settled == nil then
+            luaunit.assertEquals(pumpedTotal, total)
+            luaunit.assertTrue(pumpedDone >= done)
+            done = pumpedDone
+        end
         pumps = pumps + 1
     end
 
     luaunit.assertEquals(settled, true)
+    local afterDone, afterTotal = self.edits:DiskProgress()
+    luaunit.assertEquals(afterDone, 0)
+    luaunit.assertEquals(afterTotal, 0)
     luaunit.assertEquals(#self.runtime.alerts, armed + 3)
     luaunit.assertEquals(#Store.LoadScope("global").entries, 6)
     luaunit.assertTrue(pumps >= 2)

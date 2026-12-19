@@ -185,7 +185,7 @@ Theme.MANAGER_TOOLBAR_GAP    = 8
 Theme.MANAGER_TOOLBAR_H      = 28
 Theme.MANAGER_BULK_BAR_H     = 30
 Theme.MANAGER_IMPORT_EXPORT_W = 440
-Theme.MANAGER_IMPORT_EXPORT_H = 420
+Theme.MANAGER_IMPORT_EXPORT_H = 460
 
 --- Colors --------------------------------------------------------------------------
 
