@@ -8,6 +8,7 @@ _G.Vector4 = _G.Vector4 or { new = function(r, g, b, a) return { r, g, b, a } en
 local luaunit = require("luaunit")
 local Manager = require("src/ui/manager")
 local Confirm = require("src/ui/confirm")
+local Dialog = require("src/ui/dialog")
 
 -- Bucket/Entry builders mirroring store.lua's shapes (the Manager only reads them).
 local function alert(id, name, enabled)
@@ -81,18 +82,37 @@ local function installDialogHost(test)
                 destroyed = false,
             }
             function win:AddText(text)
-                local widget = { content = text }
+                local shown = text
+                if type(text) == "table" then shown = text.text end
+                local widget = { content = shown }
                 self.texts[#self.texts + 1] = widget
                 return widget
+            end
+            function win:AddSlider(opts)
+                opts = opts or {}
+                local slider = {
+                    opts = opts,
+                    value = opts.value or 0,
+                    disabled = opts.disabled == true,
+                }
+                function slider:SetValue(value) self.value = value end
+                function slider:GetValue() return self.value end
+                function slider:SetDisabled(disabled) self.disabled = disabled == true end
+                self.sliders = self.sliders or {}
+                self.sliders[#self.sliders + 1] = slider
+                return slider
             end
             function win:AddTextField(opts)
                 local field = { text = opts.text or "", opts = opts }
                 function field:GetText() return self.text end
+                function field:SetDisabled(disabled) self.disabled = disabled == true end
                 self.fields[#self.fields + 1] = field
                 return field
             end
             function win:AddFancyButton(label, action, opts)
-                local button = { label = label, action = action, opts = opts }
+                local button = { label = label, action = action, opts = opts or {} }
+                function button:SetText(text) self.label = text end
+                function button:SetDisabled(disabled) self.opts.disabled = disabled == true end
                 self.buttons[#self.buttons + 1] = button
                 return button
             end
@@ -966,4 +986,138 @@ function TestManager:testManagerUnblocksAfterDiskMigrationFinishes()
     luaunit.assertNil(mgr:DiskMigrationNotice())
     mgr:ToggleEnabled(7)
     luaunit.assertEquals(calls, { { "global", 7 } })
+end
+
+--- Queued bulk delete / move: same block and strip, counting write-queue steps. ---
+
+local function queuedWriteManager(self, extras)
+    local state = { busy = true, done = 0, total = 4 }
+    extras = extras or {}
+    extras.writeQueue = function()
+        return state.busy, state.done, state.total
+    end
+    local doc = bucket({ alert(7, "Horn", true) })
+    local mgr, opened = self:makeManager({
+        { key = "global", label = "Global", doc = doc },
+        { key = "player_alice", label = "Alice", doc = bucket({}) },
+    }, extras)
+    return mgr, opened, state
+end
+
+function TestManager:testManagerCanOpenWhileAQueuedBulkWriteIsDraining()
+    local mgr = queuedWriteManager(self)
+    mgr:SetVisible(true)
+    luaunit.assertTrue(mgr:IsVisible())
+    luaunit.assertTrue(mgr:ActionsBlocked())
+end
+
+function TestManager:testQueuedBulkWriteBlocksManagerActions()
+    local toggled, renamed, deleted, created, imported, bulkDeleted, bulkMoved = {}, {}, {}, {}, {}, {}, {}
+    local mgr, opened = queuedWriteManager(self, {
+        onToggleEnabled = function(scopeKey, id) toggled[#toggled + 1] = { scopeKey, id } end,
+        onRename = function(scopeKey, id, name) renamed[#renamed + 1] = { scopeKey, id, name } end,
+        onDelete = function(scopeKey, id) deleted[#deleted + 1] = { scopeKey, id } end,
+        onCreateAlert = function(scopeKey) created[#created + 1] = scopeKey; return 8 end,
+        onImportJson = function() imported[#imported + 1] = true; return true, {} end,
+        onExportEntries = function() return true, "{}", 1 end,
+        onReorderSibling = function() end,
+        onLift = function() end,
+        onBulkDelete = function() bulkDeleted[#bulkDeleted + 1] = true end,
+        onBulkMove = function() bulkMoved[#bulkMoved + 1] = true end,
+    })
+
+    mgr:SetActiveScope("player_alice")
+    luaunit.assertEquals(mgr:ActiveScopeKey(), "global")
+    mgr:_activateRow("global", mgr:VisibleRows()[1])
+    luaunit.assertEquals(opened, {})
+    mgr:ToggleEnabled(7)
+    luaunit.assertEquals(toggled, {})
+    luaunit.assertFalse(mgr:Rename(7, "Horn2"))
+    luaunit.assertEquals(renamed, {})
+    mgr:Delete(7)
+    luaunit.assertEquals(deleted, {})
+    luaunit.assertNil(mgr:CreateAlert())
+    luaunit.assertEquals(created, {})
+    mgr:OpenImport()
+    luaunit.assertEquals(imported, {})
+    mgr:ExportScope()
+    mgr:ReorderSibling(7, 1)
+    mgr:Lift(7)
+    mgr:ToggleSelection(7, false)
+    mgr:BulkDelete({ 7 })
+    luaunit.assertEquals(bulkDeleted, {})
+    mgr:BulkMove("player_alice", { 7 })
+    luaunit.assertEquals(bulkMoved, {})
+end
+
+function TestManager:testQueuedBulkWriteShowsTheMoveMessageAndStepProgress()
+    local mgr, _, state = queuedWriteManager(self)
+    local message, done, total = mgr:DiskMigrationNotice()
+    luaunit.assertStrContains(message, "moved")
+    luaunit.assertEquals({ done, total }, { 0, 4 })
+
+    state.done = 2
+    message, done, total = mgr:DiskMigrationNotice()
+    luaunit.assertEquals({ done, total }, { 2, 4 })
+end
+
+function TestManager:testManagerUnblocksWhenTheWriteQueueIsIdle()
+    local calls = {}
+    local mgr, _, state = queuedWriteManager(self, {
+        onToggleEnabled = function(scopeKey, id) calls[#calls + 1] = { scopeKey, id } end,
+    })
+    luaunit.assertTrue(mgr:ActionsBlocked())
+    state.busy = false
+    luaunit.assertFalse(mgr:ActionsBlocked())
+    luaunit.assertNil(mgr:DiskMigrationNotice())
+    mgr:ToggleEnabled(7)
+    luaunit.assertEquals(calls, { { "global", 7 } })
+end
+
+function TestManager:testDiskMigrationJobCountsWinOverWriteQueueSteps()
+    local mgr = queuedWriteManager(self, {
+        diskMigration = function()
+            return true, 0, 1
+        end,
+    })
+    local message, done, total = mgr:DiskMigrationNotice()
+    luaunit.assertStrContains(message, "moved")
+    luaunit.assertEquals({ done, total }, { 0, 1 })
+end
+
+function TestManager:testPendingImportKeepsPasteProgressAndDoesNotOpenASecondModal()
+    local windows = installDialogHost(self)
+    local parent = {}
+    local queue = { busy = false, done = 0, total = 4 }
+    local mgr = self:makeManager(
+        { { key = "global", label = "Global", doc = bucket({ alert(7, "Horn", true) }) } },
+        {
+            windowParent = function() return parent end,
+            onImportJson = function()
+                queue.busy = true
+                return true, { pending = true, message = "Imported 3 entries." }
+            end,
+            onImportProgress = function()
+                return queue.done, queue.total
+            end,
+            writeQueue = function()
+                return queue.busy, queue.done, queue.total
+            end,
+        }
+    )
+    self._dialogMgr = mgr
+
+    mgr:OpenImport()
+    luaunit.assertEquals(Dialog.depth(parent), 1)
+    local win = windows[1]
+    win.fields[1].text = "{}"
+    dialogButton(win, "Import").action()
+
+    luaunit.assertEquals(Dialog.depth(parent), 1)
+    luaunit.assertEquals(#windows, 1)
+    luaunit.assertFalse(win.destroyed)
+    luaunit.assertEquals(dialogButton(win, "Saving...").label, "Saving...")
+    luaunit.assertEquals(win.texts[#win.texts].content, "Saving imported alerts (0 of 4).")
+    luaunit.assertEquals(#win.sliders, 1)
+    luaunit.assertNil(mgr:DiskMigrationNotice())
 end
