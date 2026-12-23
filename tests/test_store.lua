@@ -58,6 +58,7 @@ end
 
 function TestStore:tearDown()
     Store.CancelAlertLoads()
+    Store.ResetWriteQueue()
     WatchdogMigrations.Bind(nil)
     PersistentDB = nil
 end
@@ -2567,6 +2568,264 @@ function TestStore:testATreeEditWhileTheNewScopeKeyIsAbsentStoresEveryAlert()
     local again = Store.LoadScope("global")
     luaunit.assertEquals(again.entries[1].name, "Renamed")
     luaunit.assertEquals(again.entries[1].graph.nodes[1].type, "fixture.trigger")
+end
+
+--- Write queue: the Store owns the two-commits-per-tick budget. ---------------------
+
+local function countCommits()
+    local n = { writes = 0 }
+    local innerSet = PersistentDB.SetString
+    local innerDelete = PersistentDB.Delete
+    function PersistentDB:SetString(key, value)
+        n.writes = n.writes + 1
+        return innerSet(self, key, value)
+    end
+    function PersistentDB:Delete(key)
+        n.writes = n.writes + 1
+        return innerDelete(self, key)
+    end
+    return n
+end
+
+local function alertWriteSteps(doc)
+    local alerts = {}
+    for _, entry in ipairs(Store.Leaves(doc)) do
+        local saved = entry
+        alerts[#alerts + 1] = {
+            key = "global",
+            id = saved.id,
+            run = function()
+                return Store.SaveAlert("global", saved)
+            end,
+        }
+    end
+    return alerts
+end
+
+-- A batch of more than two keys used to finish inside the click. With the
+-- budget on, the calling callback writes nothing and the keys stay absent.
+function TestStore:testALargeWriteBatchDoesNotCommitInTheCallingCallback()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", true),
+        seedAlert(self, doc, "gamma", true),
+    }
+    WatchdogMigrations.Bind(self.registry)
+    Store.EnableWriteBudget()
+    local commits = countCommits()
+
+    local ok, _, mode = Store.CommitWrites({
+        alerts = alertWriteSteps(doc),
+        scopes = { { key = "global", doc = doc } },
+        deletes = {},
+    })
+
+    luaunit.assertEquals(ok, true)
+    luaunit.assertEquals(mode, "queued")
+    luaunit.assertEquals(commits.writes, 0)
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    for _, id in ipairs(ids) do
+        luaunit.assertNil(PersistentDB:GetString("scope_global_alert_" .. id))
+    end
+end
+
+-- Each pump commits at most two keys. After the queue is idle the split
+-- document on disk matches the batch that was queued.
+function TestStore:testPumpWritesAtMostTwoKeysAndLeavesDiskMatching()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", true),
+        seedAlert(self, doc, "gamma", true),
+    }
+    WatchdogMigrations.Bind(self.registry)
+    Store.EnableWriteBudget()
+    local settled = nil
+    local commits = countCommits()
+
+    Store.CommitWrites({
+        alerts = alertWriteSteps(doc),
+        scopes = { { key = "global", doc = doc } },
+        deletes = {},
+        onDone = function(ok) settled = ok end,
+    })
+    luaunit.assertEquals(commits.writes, 0)
+
+    local pumps = 0
+    while settled == nil and pumps < 8 do
+        local at = commits.writes
+        Store.PumpWrites()
+        if commits.writes > at then
+            luaunit.assertTrue((commits.writes - at) <= Store.WRITES_PER_TICK)
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertEquals(settled, true)
+    luaunit.assertTrue(pumps >= 2)
+    luaunit.assertFalse(Store.WriteBusy())
+    local loaded = Store.LoadScope("global")
+    luaunit.assertEquals(#loaded.entries, 3)
+    luaunit.assertEquals(loaded.entries[1].name, "alpha")
+    luaunit.assertEquals(loaded.entries[2].name, "beta")
+    luaunit.assertEquals(loaded.entries[3].name, "gamma")
+    for _, id in ipairs(ids) do
+        luaunit.assertNotNil(PersistentDB:GetString("scope_global_alert_" .. id))
+        luaunit.assertEquals(Store.FindById(loaded, id).graph.nodes[1].type, "fixture.trigger")
+    end
+end
+
+-- Enable, rename, and a one-alert save stay inside the click that asked.
+function TestStore:testTwoOrFewerCommitsFinishInTheCallingCallback()
+    local doc = Store.Empty()
+    local id = seedAlert(self, doc, "alpha", true)
+    WatchdogMigrations.Bind(self.registry)
+    luaunit.assertTrue(Store.SaveAlert("global", Store.FindById(doc, id)))
+    luaunit.assertTrue(Store.SaveScope("global", doc))
+    Store.FindById(doc, id).name = "renamed"
+    Store.EnableWriteBudget()
+    local commits = countCommits()
+
+    local ok, _, mode = Store.CommitWrites({
+        alerts = {},
+        scopes = { { key = "global", doc = doc } },
+        deletes = {},
+    })
+
+    luaunit.assertEquals(ok, true)
+    luaunit.assertEquals(mode, false)
+    luaunit.assertEquals(commits.writes, 1)
+    luaunit.assertEquals(Store.LoadScope("global").entries[1].name, "renamed")
+    luaunit.assertFalse(Store.WriteBusy())
+end
+
+-- A save that arrives while a batch owns the disk waits, even when that
+-- save is only one key. Autosave uses the same busy check.
+function TestStore:testAWriteStartedWhileTheQueueIsBusyWaitsForPump()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", true),
+        seedAlert(self, doc, "gamma", true),
+    }
+    WatchdogMigrations.Bind(self.registry)
+    Store.EnableWriteBudget()
+    Store.CommitWrites({
+        alerts = alertWriteSteps(doc),
+        scopes = { { key = "global", doc = doc } },
+        deletes = {},
+    })
+    luaunit.assertTrue(Store.WriteBusy())
+    Store.FindById(doc, ids[1]).name = "later"
+    local commits = countCommits()
+
+    local ok, _, mode = Store.CommitWrites({
+        alerts = {},
+        scopes = { { key = "global", doc = doc } },
+        deletes = {},
+    })
+
+    luaunit.assertEquals(ok, true)
+    luaunit.assertEquals(mode, "queued")
+    luaunit.assertEquals(commits.writes, 0)
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+
+    local pumps = 0
+    while Store.WriteBusy() and pumps < 8 do
+        local at = commits.writes
+        Store.PumpWrites()
+        if commits.writes > at then
+            luaunit.assertTrue((commits.writes - at) <= Store.WRITES_PER_TICK)
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertFalse(Store.WriteBusy())
+    luaunit.assertEquals(Store.LoadScope("global").entries[1].name, "later")
+    for _, id in ipairs(ids) do
+        luaunit.assertNotNil(PersistentDB:GetString("scope_global_alert_" .. id))
+    end
+end
+
+-- Shutdown drains leftover writes. A short batch still lands on disk.
+function TestStore:testFlushWritesDrainsTheQueueOntoDisk()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", true),
+        seedAlert(self, doc, "gamma", true),
+    }
+    WatchdogMigrations.Bind(self.registry)
+    Store.EnableWriteBudget()
+    Store.CommitWrites({
+        alerts = alertWriteSteps(doc),
+        scopes = { { key = "global", doc = doc } },
+        deletes = {},
+    })
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+
+    Store.FlushWrites()
+
+    luaunit.assertFalse(Store.WriteBusy())
+    local loaded = Store.LoadScope("global")
+    luaunit.assertEquals(#loaded.entries, 3)
+    for i, name in ipairs({ "alpha", "beta", "gamma" }) do
+        luaunit.assertEquals(loaded.entries[i].name, name)
+        luaunit.assertNotNil(PersistentDB:GetString("scope_global_alert_" .. ids[i]))
+        luaunit.assertEquals(loaded.entries[i].graph.nodes[1].type, "fixture.trigger")
+    end
+end
+
+-- Bulk delete writes the tree first, then drops each alert key. The same
+-- two-commits-per-pump budget applies, and disk matches after the queue is idle.
+function TestStore:testPumpWritesAQueuedBulkDeleteOntoDisk()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", true),
+        seedAlert(self, doc, "gamma", true),
+    }
+    saveSplit(self, doc)
+    Store.EnableWriteBudget()
+    local empty = Store.Empty()
+    empty.version = doc.version
+    local deletes = {}
+    for _, id in ipairs(ids) do
+        local alertId = id
+        deletes[#deletes + 1] = function()
+            return Store.DeleteAlertKey("global", alertId)
+        end
+    end
+    local commits = countCommits()
+
+    local ok, _, mode = Store.CommitWrites({
+        alerts = {},
+        scopes = { { key = "global", doc = empty } },
+        deletes = deletes,
+    })
+
+    luaunit.assertEquals(ok, true)
+    luaunit.assertEquals(mode, "queued")
+    luaunit.assertEquals(commits.writes, 0)
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
+
+    local pumps = 0
+    while Store.WriteBusy() and pumps < 8 do
+        local at = commits.writes
+        Store.PumpWrites()
+        if commits.writes > at then
+            luaunit.assertTrue((commits.writes - at) <= Store.WRITES_PER_TICK)
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertFalse(Store.WriteBusy())
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 0)
+    for _, id in ipairs(ids) do
+        luaunit.assertNil(PersistentDB:GetString("scope_global_alert_" .. id))
+    end
+    luaunit.assertTrue(pumps >= 2)
 end
 
 return TestStore

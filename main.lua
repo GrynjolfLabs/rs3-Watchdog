@@ -444,7 +444,7 @@ edits = ScopeEdits.new({
     end,
     onSaveFailed = reportFailedSave,
 })
-edits:EnableBudget()
+Store.EnableWriteBudget()
 
 -- The Scope module returns one result. This applies it. The module does not
 -- show, hide, or rename the Editor, and it does not call navBack.
@@ -738,7 +738,7 @@ local function onLogic()
     -- Two restores, then two commits. A full drain here would cross the
     -- client's one-second callback limit.
     pcall(function() Store.PumpAlertLoads(Store.LOADS_PER_TICK) end)
-    pcall(function() edits:Pump() end)
+    pcall(function() Store.PumpWrites() end)
     pcall(function() manager:RefreshImportProgress() end)
     pcall(function() runtime:Update() end)
     -- A tracking revoke discards the character bucket. Leave the editor if it was bound there.
@@ -894,7 +894,7 @@ function api.Stop()
         pcall(function() runtime.objectMarkerCapture:Cancel() end)
     end
     HubLayers.Stop()
-    pcall(function() edits:Flush() end)
+    pcall(function() Store.FlushWrites() end)
     pcall(persistNow)
     pcall(function() Event.Logic.Unsubscribe(Events.Logic) end)
     pcall(function() Event.Draw.Unsubscribe(Events.Draw) end)
@@ -987,7 +987,7 @@ print("Watchdog editor loaded")
 
 -- ADR-0008: Save here, but let the client destroy the UI tree.
 function PluginShutdown()
-    pcall(function() edits:Flush() end)
+    pcall(function() Store.FlushWrites() end)
     pcall(persistNow)
     -- Unsubscribe only. Destroying the settings page here is the shutdown crash.
     HubLayers.Unbind()

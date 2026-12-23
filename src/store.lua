@@ -1531,4 +1531,248 @@ function Store.MigrateScope(identity)
     return migrateIdentity(identity)
 end
 
+-- The client ends a Lua callback at 1000ms, and time inside SetString counts.
+-- Import, bulk delete, and a large move used to commit every key in that click.
+-- Two commits per tick stay under the second. Shutdown is the only full drain.
+Store.WRITES_PER_TICK = 2
+
+-- Off in tests, so a save still finishes inside the call. main turns it on.
+local writeBudget = false
+local writeAlerts = {}
+local writeAlertIds = {}
+local writeScopes = {}
+local writeDeletes = {}
+local writeWaiters = {}
+local writeError = nil
+local writeErrorWaiters = nil
+-- Steps added to the current disk batch, and how many of those ran.
+-- The import dialog reads these while the queue drains.
+local writeQueued = 0
+local writeFinished = 0
+
+function Store.EnableWriteBudget()
+    writeBudget = true
+end
+
+-- Tests share this module. Drop the budget and any leftover batch so the
+-- next case still finishes a save inside the call.
+function Store.ResetWriteQueue()
+    writeBudget = false
+    writeAlerts = {}
+    writeAlertIds = {}
+    writeScopes = {}
+    writeDeletes = {}
+    writeWaiters = {}
+    writeError = nil
+    writeErrorWaiters = nil
+    writeQueued = 0
+    writeFinished = 0
+end
+
+local function writePending()
+    return writeAlerts[1] ~= nil
+        or writeScopes[1] ~= nil
+        or writeDeletes[1] ~= nil
+end
+
+-- True while a batch still owns the disk, including the tick that only
+-- delivers the finished callback. Autosave must not commit on that tick.
+function Store.WriteBusy()
+    return writeError ~= nil or writePending() or writeWaiters[1] ~= nil
+end
+
+local function resetWriteProgress()
+    writeQueued = 0
+    writeFinished = 0
+end
+
+local function noteWriteQueued()
+    writeQueued = writeQueued + 1
+end
+
+-- Idle is 0, 0. The import dialog reads this while the queue drains.
+---@return integer done
+---@return integer total
+function Store.WriteProgress()
+    return writeFinished, writeQueued
+end
+
+---@param key string
+---@param id integer|nil
+---@param step fun(): boolean, string|nil
+function Store.EnqueueAlertWrite(key, id, step)
+    local token = nil
+    if id ~= nil then
+        token = tostring(key) .. "\0" .. tostring(id)
+        if writeAlertIds[token] then return end
+        writeAlertIds[token] = true
+    end
+    writeAlerts[#writeAlerts + 1] = function()
+        if token ~= nil then writeAlertIds[token] = nil end
+        return step()
+    end
+    noteWriteQueued()
+end
+
+-- Latest tree wins. A scope already waiting keeps its place so a destination
+-- scope still lands before the source scope, and before any key delete.
+---@param key string
+---@param doc Watchdog.Bucket
+---@param after fun()|nil
+local function markWriteScope(key, doc, after)
+    for _, item in ipairs(writeScopes) do
+        if item.key == key then
+            item.doc = doc
+            if after ~= nil then item.after = after end
+            return
+        end
+    end
+    writeScopes[#writeScopes + 1] = { key = key, doc = doc, after = after }
+    noteWriteQueued()
+end
+
+-- Alerts, then scope trees, then deletes. A crash can leave an orphan key.
+-- It cannot leave a tree row whose key was already deleted, and it cannot
+-- leave a new row whose key was never written: the scope step runs only
+-- after the alert steps queued ahead of it.
+---@param opts { alerts: { key: string, id: integer|nil, run: fun(): boolean, string|nil }[], scopes: { key: string, doc: Watchdog.Bucket, after: fun()|nil }[], deletes: (fun(): boolean)[], onDone: (fun(ok: boolean, reason: string|nil))? }
+---@return boolean ok
+---@return string|nil reason
+---@return boolean|string mode  # true when the scope write failed, "queued" when the tick budget took it
+function Store.CommitWrites(opts)
+    opts = opts or {}
+    local alerts = opts.alerts or {}
+    local scopes = opts.scopes or {}
+    local deletes = opts.deletes or {}
+    local total = #alerts + #scopes + #deletes
+    local defer = writeBudget == true and (Store.WriteBusy() or total > Store.WRITES_PER_TICK)
+    if defer then
+        for _, item in ipairs(alerts) do
+            Store.EnqueueAlertWrite(item.key, item.id, item.run)
+        end
+        for _, scope in ipairs(scopes) do
+            markWriteScope(scope.key, scope.doc, scope.after)
+        end
+        for _, step in ipairs(deletes) do
+            writeDeletes[#writeDeletes + 1] = step
+            noteWriteQueued()
+        end
+        if opts.onDone ~= nil then
+            writeWaiters[#writeWaiters + 1] = opts.onDone
+        end
+        return true, nil, "queued"
+    end
+    for _, item in ipairs(alerts) do
+        local ok, reason = item.run()
+        if not ok then return false, reason, false end
+    end
+    for _, scope in ipairs(scopes) do
+        local ok, reason = Store.SaveScope(scope.key, scope.doc)
+        if not ok then return false, reason, true end
+        if scope.after ~= nil then scope.after() end
+    end
+    for _, step in ipairs(deletes) do
+        step()
+    end
+    return true, nil, false
+end
+
+---@param ok boolean
+---@param reason string|nil
+local function finishWriteWaiters(ok, reason)
+    local waiters = writeWaiters
+    writeWaiters = {}
+    resetWriteProgress()
+    for _, fn in ipairs(waiters) do
+        fn(ok, reason)
+    end
+end
+
+local function failWrites(reason)
+    writeAlerts = {}
+    writeAlertIds = {}
+    writeScopes = {}
+    writeDeletes = {}
+    -- Snapshot the waiters that belong to this batch. A save that arrives
+    -- before the dialog tick must not be told this batch failed.
+    writeError = reason or "failed"
+    writeErrorWaiters = writeWaiters
+    writeWaiters = {}
+end
+
+local function runOneWriteStep()
+    local step = table.remove(writeAlerts, 1)
+    if step ~= nil then
+        local ok, reason = step()
+        if not ok then
+            failWrites(reason)
+            return false
+        end
+        writeFinished = writeFinished + 1
+        return true
+    end
+    local scope = table.remove(writeScopes, 1)
+    if scope ~= nil then
+        local ok, reason = Store.SaveScope(scope.key, scope.doc)
+        if not ok then
+            failWrites(reason)
+            return false
+        end
+        if scope.after ~= nil then scope.after() end
+        writeFinished = writeFinished + 1
+        return true
+    end
+    local deleteStep = table.remove(writeDeletes, 1)
+    if deleteStep ~= nil then
+        deleteStep()
+        writeFinished = writeFinished + 1
+        return true
+    end
+    return false
+end
+
+-- A few commits, then return. The callback that finishes a batch does no
+-- sqlite of its own; the dialog and the manager rebuild land on the next tick.
+function Store.PumpWrites()
+    if writeError ~= nil then
+        local reason = writeError
+        local waiters = writeErrorWaiters or {}
+        writeError = nil
+        writeErrorWaiters = nil
+        resetWriteProgress()
+        for _, fn in ipairs(waiters) do
+            fn(false, reason)
+        end
+        return
+    end
+    if not writePending() then
+        if writeWaiters[1] ~= nil then
+            finishWriteWaiters(true)
+        else
+            resetWriteProgress()
+        end
+        return
+    end
+    local wrote = 0
+    while wrote < Store.WRITES_PER_TICK and writePending() do
+        if not runOneWriteStep() then return end
+        wrote = wrote + 1
+    end
+end
+
+-- Process exit. The one-second hook can still fire if a lot is queued; the
+-- caller pcalls this. Waiters are dropped so shutdown does not rebuild UI.
+function Store.FlushWrites()
+    local guard = 0
+    while writePending() and guard < 100000 do
+        guard = guard + 1
+        if not runOneWriteStep() then break end
+    end
+    writeWaiters = {}
+    writeErrorWaiters = nil
+    writeError = nil
+    writeAlertIds = {}
+    resetWriteProgress()
+end
+
 return Store

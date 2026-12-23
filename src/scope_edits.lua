@@ -31,15 +31,10 @@ local PresetCopy = require("src/preset_copy")
 ---@field _savedEncode string|nil
 ---@field _pendingAlerts table<string, integer[]>
 ---@field _sizeWarned boolean
----@field _budget boolean
----@field _diskQueued integer
----@field _diskFinished integer
 local ScopeEdits = {}
 ScopeEdits.__index = ScopeEdits
 
--- The client ends a Lua callback at 1000ms, and time inside SetString counts.
--- Import, bulk delete, and a large move used to commit every key in that click.
--- Two commits per tick stay under the second. Shutdown is the only full drain.
+-- Same budget the Store owns. Tests that pump a large import still read this.
 ScopeEdits.WRITES_PER_TICK = 2
 
 local function leave()
@@ -116,20 +111,6 @@ function ScopeEdits.new(deps)
         -- The size dialog for the open alert. Not stored. Closing the alert
         -- or a successful save clears it, so the next oversize edit warns again.
         _sizeWarned = false,
-        -- Off in tests, so a save still finishes inside the call. main turns
-        -- it on. The queues below are the commits that would have blown the
-        -- one-second callback.
-        _budget = false,
-        _diskAlerts = {},
-        _diskAlertIds = {},
-        _diskScopes = {},
-        _diskDeletes = {},
-        _diskWaiters = {},
-        _diskError = nil,
-        -- Steps added to the current disk batch, and how many of those ran.
-        -- The import dialog reads these while the queue drains.
-        _diskQueued = 0,
-        _diskFinished = 0,
     }, ScopeEdits)
 end
 
@@ -164,207 +145,59 @@ function ScopeEdits:_report(reason)
 end
 
 function ScopeEdits:EnableBudget()
-    self._budget = true
-end
-
-function ScopeEdits:_diskPending()
-    return self._diskAlerts[1] ~= nil
-        or self._diskScopes[1] ~= nil
-        or self._diskDeletes[1] ~= nil
+    self.store.EnableWriteBudget()
 end
 
 -- True while a batch still owns the disk, including the tick that only
 -- delivers the finished callback. Autosave must not commit on that tick.
 function ScopeEdits:DiskBusy()
-    return self._diskError ~= nil or self:_diskPending() or self._diskWaiters[1] ~= nil
-end
-
-function ScopeEdits:_resetDiskProgress()
-    self._diskQueued = 0
-    self._diskFinished = 0
-end
-
-function ScopeEdits:_noteDiskQueued()
-    self._diskQueued = self._diskQueued + 1
+    return self.store.WriteBusy()
 end
 
 -- Idle is 0, 0. The import dialog reads this while the queue drains.
 ---@return integer done
 ---@return integer total
 function ScopeEdits:DiskProgress()
-    return self._diskFinished, self._diskQueued
+    return self.store.WriteProgress()
 end
 
----@param key string
----@param id integer|nil
----@param step fun(): boolean, string|nil
-function ScopeEdits:_addAlertStep(key, id, step)
-    local token = nil
-    if id ~= nil then
-        token = tostring(key) .. "\0" .. tostring(id)
-        if self._diskAlertIds[token] then return end
-        self._diskAlertIds[token] = true
-    end
-    self._diskAlerts[#self._diskAlerts + 1] = function()
-        if token ~= nil then self._diskAlertIds[token] = nil end
-        return step()
-    end
-    self:_noteDiskQueued()
-end
-
--- Latest tree wins. A scope already waiting keeps its place so a destination
--- scope still lands before the source scope, and before any key delete.
----@param key string
----@param doc Watchdog.Bucket
-function ScopeEdits:_markScope(key, doc)
-    for _, item in ipairs(self._diskScopes) do
-        if item.key == key then
-            item.doc = doc
-            return
-        end
-    end
-    self._diskScopes[#self._diskScopes + 1] = { key = key, doc = doc }
-    self:_noteDiskQueued()
-end
-
----@param ok boolean
----@param reason string|nil
-function ScopeEdits:_finishWaiters(ok, reason)
-    local waiters = self._diskWaiters
-    self._diskWaiters = {}
-    self:_resetDiskProgress()
-    for _, fn in ipairs(waiters) do
-        fn(ok, reason)
-    end
-end
-
-function ScopeEdits:_failDisk(reason)
-    self._diskAlerts = {}
-    self._diskAlertIds = {}
-    self._diskScopes = {}
-    self._diskDeletes = {}
-    -- Snapshot the waiters that belong to this batch. A save that arrives
-    -- before the dialog tick must not be told this batch failed.
-    self._diskError = reason or "failed"
-    self._diskErrorWaiters = self._diskWaiters
-    self._diskWaiters = {}
-end
-
--- Alerts, then scope trees, then deletes. A crash can leave an orphan key.
--- It cannot leave a tree row whose key was already deleted, and it cannot
--- leave a new row whose key was never written: the scope step runs only
--- after the alert steps queued ahead of it.
+-- Alerts, then scope trees, then deletes. The Store owns the queue and the
+-- two-commits-per-tick budget. A successful scope write clears the pending
+-- alert ids for that key.
 ---@param opts { alerts: { key: string, id: integer|nil, run: fun(): boolean, string|nil }[], scopes: { key: string, doc: Watchdog.Bucket }[], deletes: (fun(): boolean)[], onDone: (fun(ok: boolean, reason: string|nil))? }
 ---@return boolean ok
 ---@return string|nil reason
 ---@return boolean|string mode  # true when the scope write failed, "queued" when the tick budget took it
 function ScopeEdits:_commit(opts)
-    local total = #opts.alerts + #opts.scopes + #opts.deletes
-    local defer = self._budget == true and (self:DiskBusy() or total > ScopeEdits.WRITES_PER_TICK)
-    if defer then
-        for _, item in ipairs(opts.alerts) do
-            self:_addAlertStep(item.key, item.id, item.run)
-        end
-        for _, scope in ipairs(opts.scopes) do
-            self:_markScope(scope.key, scope.doc)
-        end
-        for _, step in ipairs(opts.deletes) do
-            self._diskDeletes[#self._diskDeletes + 1] = step
-            self:_noteDiskQueued()
-        end
-        if opts.onDone ~= nil then
-            self._diskWaiters[#self._diskWaiters + 1] = opts.onDone
-        end
-        return true, nil, "queued"
+    local scopes = {}
+    for _, scope in ipairs(opts.scopes or {}) do
+        local key = scope.key
+        scopes[#scopes + 1] = {
+            key = key,
+            doc = scope.doc,
+            after = function()
+                self._pendingAlerts[key] = nil
+            end,
+        }
     end
-    for _, item in ipairs(opts.alerts) do
-        local ok, reason = item.run()
-        if not ok then return false, reason, false end
-    end
-    for _, scope in ipairs(opts.scopes) do
-        local ok, reason = self.store.SaveScope(scope.key, scope.doc)
-        if not ok then return false, reason, true end
-        self._pendingAlerts[scope.key] = nil
-    end
-    for _, step in ipairs(opts.deletes) do
-        step()
-    end
-    return true, nil, false
-end
-
-function ScopeEdits:_runOneDiskStep()
-    local step = table.remove(self._diskAlerts, 1)
-    if step ~= nil then
-        local ok, reason = step()
-        if not ok then
-            self:_failDisk(reason)
-            return false
-        end
-        self._diskFinished = self._diskFinished + 1
-        return true
-    end
-    local scope = table.remove(self._diskScopes, 1)
-    if scope ~= nil then
-        local ok, reason = self.store.SaveScope(scope.key, scope.doc)
-        if not ok then
-            self:_failDisk(reason)
-            return false
-        end
-        self._pendingAlerts[scope.key] = nil
-        self._diskFinished = self._diskFinished + 1
-        return true
-    end
-    local deleteStep = table.remove(self._diskDeletes, 1)
-    if deleteStep ~= nil then
-        deleteStep()
-        self._diskFinished = self._diskFinished + 1
-        return true
-    end
-    return false
+    return self.store.CommitWrites({
+        alerts = opts.alerts,
+        scopes = scopes,
+        deletes = opts.deletes,
+        onDone = opts.onDone,
+    })
 end
 
 -- A few commits, then return. The callback that finishes a batch does no
 -- sqlite of its own; the dialog and the manager rebuild land on the next tick.
 function ScopeEdits:Pump()
-    if self._diskError ~= nil then
-        local reason = self._diskError
-        local waiters = self._diskErrorWaiters or {}
-        self._diskError = nil
-        self._diskErrorWaiters = nil
-        self:_resetDiskProgress()
-        for _, fn in ipairs(waiters) do
-            fn(false, reason)
-        end
-        return
-    end
-    if not self:_diskPending() then
-        if self._diskWaiters[1] ~= nil then
-            self:_finishWaiters(true)
-        else
-            self:_resetDiskProgress()
-        end
-        return
-    end
-    local wrote = 0
-    while wrote < ScopeEdits.WRITES_PER_TICK and self:_diskPending() do
-        if not self:_runOneDiskStep() then return end
-        wrote = wrote + 1
-    end
+    self.store.PumpWrites()
 end
 
 -- Process exit. The one-second hook can still fire if a lot is queued; the
 -- caller pcalls this. Waiters are dropped so shutdown does not rebuild UI.
 function ScopeEdits:Flush()
-    local guard = 0
-    while self:_diskPending() and guard < 100000 do
-        guard = guard + 1
-        if not self:_runOneDiskStep() then break end
-    end
-    self._diskWaiters = {}
-    self._diskErrorWaiters = nil
-    self._diskError = nil
-    self._diskAlertIds = {}
-    self:_resetDiskProgress()
+    self.store.FlushWrites()
 end
 
 -- The open alert changed while a batch owns the disk. The step reads the
@@ -372,7 +205,7 @@ end
 ---@param key string
 ---@param alertId integer
 function ScopeEdits:_enqueueAlertRewrite(key, alertId)
-    self:_addAlertStep(key, alertId, function()
+    self.store.EnqueueAlertWrite(key, alertId, function()
         local doc = self:_bucket(key)
         if doc == nil then return true end
         local pending = self.store.FindById(doc, alertId)

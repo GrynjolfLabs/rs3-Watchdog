@@ -79,6 +79,7 @@ function TestStarterAlerts:tearDown()
     require("src/nodes/triggers/resource").SetReader(nil)
     audio = nil
     if Watchdog and Watchdog.Stop then Watchdog.Stop() end
+    require("src/store").ResetWriteQueue()
     for _, name in ipairs(globals) do _G[name] = self.saved[name] end
 end
 
