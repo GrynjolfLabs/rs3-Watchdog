@@ -8,8 +8,10 @@
 -- pass the scope identity. This module maps it to the stored name. While the new key is
 -- absent, load still reads the un-prefixed document. Saves write the new keys and leave
 -- that document where it is, so a later edit cannot copy a deleted alert back.
--- With the write budget on, startup only enqueues the global copy. A logic tick
--- then decodes that document or writes two keys.
+-- With the write budget on, startup lists keys and enqueues the copies:
+-- global, then the preset library, then each numeric character key. A logic
+-- tick then decodes one document or writes two keys. The load queue stays
+-- idle until that batch finishes or fails.
 --
 -- `id` is identity: every op keys on `id`, never `name` (display text, not unique). Alerts
 -- carry Serialize `graph` + `layout`; groups carry `children`. Layout is an array of
@@ -1558,6 +1560,9 @@ local diskWrites = {}
 local diskFailures = {}
 local diskQueued = 0
 local diskFinished = 0
+-- Identities whose copy already failed this session. The load that arms
+-- that character shows the dialog. The next startup retries.
+local diskFailedIds = {}
 
 local function resetDiskMigration()
     diskJobs = {}
@@ -1567,6 +1572,7 @@ local function resetDiskMigration()
     diskFailures = {}
     diskQueued = 0
     diskFinished = 0
+    diskFailedIds = {}
 end
 
 -- True while a listed copy is still waiting to decode or write. The load
@@ -1603,9 +1609,32 @@ local function diskCopyNeeded(identity)
 end
 
 ---@param identity string
+---@return boolean
+local function diskJobQueued(identity)
+    if diskDecoded ~= nil and diskDecoded.identity == identity then return true end
+    for i = diskJobAt, #diskJobs do
+        if diskJobs[i].identity == identity then return true end
+    end
+    return false
+end
+
+---@param identity string
 local function enqueueDiskJob(identity)
-    if not diskCopyNeeded(identity) then return end
-    diskJobs[#diskJobs + 1] = { identity = identity }
+    if diskJobQueued(identity) or not diskCopyNeeded(identity) then return end
+    diskJobs[#diskJobs + 1] = { kind = "scope", identity = identity }
+    diskQueued = diskQueued + 1
+end
+
+-- presets.lua requires Store, so this module cannot require it at load.
+-- The helper is fetched on the first preset job.
+local function presetsModule()
+    return require("src/presets")
+end
+
+local function enqueuePresetJob()
+    if diskJobQueued("presets") then return end
+    if not presetsModule().NeedsLegacyCopy() then return end
+    diskJobs[#diskJobs + 1] = { kind = "presets", identity = "presets" }
     diskQueued = diskQueued + 1
 end
 
@@ -1645,6 +1674,7 @@ end
 ---@param name string|nil
 local function noteDiskFailure(identity, reason, name)
     diskFailures[#diskFailures + 1] = { identity = identity, reason = reason, name = name }
+    diskFailedIds[identity] = true
     if log ~= nil then
         log("Watchdog: could not migrate scope '" .. tostring(identity) .. "'")
     end
@@ -1687,21 +1717,53 @@ local function queueDiskWrites(identity, doc)
     end
 end
 
+-- Payload keys first. The index is written only after every payload is
+-- stored, so the library never lists a preset whose graph was not written.
+---@param doc Watchdog.PresetDoc
+local function queuePresetWrites(doc)
+    diskWrites = {}
+    for _, preset in ipairs(doc.presets or {}) do
+        local saved = preset
+        diskWrites[#diskWrites + 1] = function()
+            local ok, reason = presetsModule().WriteCopiedPayload(saved)
+            if not ok then return false, reason or "failed", saved.name end
+            return true
+        end
+    end
+    diskWrites[#diskWrites + 1] = function()
+        local ok, reason = presetsModule().WriteCopiedIndex(doc)
+        if not ok then return false, reason or "failed" end
+        return true
+    end
+end
+
 -- One tick: decode the next document, or write two keys. Never both.
 local function pumpDiskMigration()
     if diskDecoded == nil and diskWrites[1] == nil then
         local job = diskJobs[diskJobAt]
         if job == nil then return end
-        local doc, problem = decodeLegacyDocument(job.identity)
+        local doc, problem
+        if job.kind == "presets" then
+            doc, problem = presetsModule().DecodeLegacyCopy()
+        else
+            doc, problem = decodeLegacyDocument(job.identity)
+        end
         if doc == nil then
-            if problem == "timeout" then
+            -- An unreadable scope stays a log line and creates no new key.
+            -- An unreadable preset library is a failed copy, matching the
+            -- save dialog the synchronous library copy already showed.
+            if problem == "timeout" or job.kind == "presets" then
                 noteDiskFailure(job.identity, "failed", nil)
             end
             finishDiskJob()
             return
         end
         diskDecoded = { identity = job.identity, doc = doc }
-        queueDiskWrites(job.identity, doc)
+        if job.kind == "presets" then
+            queuePresetWrites(doc)
+        else
+            queueDiskWrites(job.identity, doc)
+        end
         return
     end
     local wrote = 0
@@ -1722,11 +1784,10 @@ local function pumpDiskMigration()
 end
 
 -- Keys are copied out of IterateEntries before any migration write. A failed
--- list still migrates `global`. Numeric character keys are migrated from that
--- copy. A display-name `player_*` key is not read. Tracking permission is not
--- consulted: the id is already in the key.
--- With the write budget on, `global` is only enqueued. Character copies stay
--- on this call until the later batch ticket.
+-- list still migrates `global` and presets. Numeric character keys are
+-- migrated from that copy. A display-name `player_*` key is not read.
+-- Tracking permission is not consulted: the id is already in the key.
+-- With the write budget on, the copies are only enqueued, in that order.
 ---@return { identity: string, reason: "size"|"failed", name: string|nil }[]
 function Store.MigrateListed()
     local listed = listStorageKeys()
@@ -1745,9 +1806,17 @@ function Store.MigrateListed()
     end
     if writeBudget == true then
         enqueueDiskJob("global")
-    else
-        take("global")
+        enqueuePresetJob()
+        if listed ~= nil then
+            for _, key in ipairs(listed) do
+                if key:match("^player_%d+$") ~= nil then
+                    enqueueDiskJob(key)
+                end
+            end
+        end
+        return failures
     end
+    take("global")
     if listed ~= nil then
         for _, key in ipairs(listed) do
             if key:match("^player_%d+$") ~= nil then
@@ -1758,12 +1827,18 @@ function Store.MigrateListed()
     return failures
 end
 
--- The bucket loader calls this once it knows the tracking id, and it finishes
--- before that scope is armed. A character the startup list never saw still
--- moves here. An identity that already has its new key is left alone.
+-- The bucket loader calls this once it knows the tracking id. A character the
+-- startup list never saw still moves here. An identity that already has its
+-- new key is left alone. With the budget on, a needed copy is only enqueued
+-- when it is not already in the batch. The loader waits for that batch.
 ---@param identity string
 ---@return { identity: string, reason: "size"|"failed", name: string|nil }|nil
 function Store.MigrateScope(identity)
+    if writeBudget == true then
+        if diskFailedIds[identity] then return nil end
+        enqueueDiskJob(identity)
+        return nil
+    end
     return migrateIdentity(identity)
 end
 

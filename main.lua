@@ -250,11 +250,37 @@ local function loadGlobalAfterCopy()
 end
 
 
+-- Character copies that failed while that Bucket was not loaded. The load
+-- that later arms the character shows the dialog.
+local pendingCharacterFailures = {}
+
 local function noteDiskMigrationFailures()
     for _, fail in ipairs(Store.TakeDiskMigrationFailures()) do
-        if fail.identity == "global" then
+        if fail.identity == "global" or fail.identity == "presets" then
             queueSaveFailure(fail)
+        else
+            pendingCharacterFailures[fail.identity] = fail
         end
+    end
+end
+
+-- Read this character after the copy batch. A failed copy uses the legacy
+-- document, strips graphs so those alerts do not fire, and shows the dialog.
+local function armCharacterScope()
+    if charScope == nil then return end
+    local key = charScope.key
+    local fail = pendingCharacterFailures[key]
+    if fail ~= nil then
+        pendingCharacterFailures[key] = nil
+        queueSaveFailure(fail)
+    end
+    local playerDoc, unread, problem, split = Store.ReadScopeTree(key)
+    queueLoadNotice(unread, problem)
+    presentLoadNotices()
+    charScope.doc = playerDoc
+    charScope.alerts = charScope.alerts or {}
+    if split then
+        queueCharacterLoads()
     end
 end
 
@@ -267,7 +293,7 @@ local function finishDiskMigrationIfIdle()
     end
     if charLoadPending then
         charLoadPending = false
-        queueCharacterLoads()
+        armCharacterScope()
     end
     presentLoadNotices()
 end
@@ -276,39 +302,35 @@ runtime:SetBucketLoader(function(trackingId)
     local key = Store.PlayerKey(trackingId)
     -- Disk migration finishes before this scope is armed. A character the
     -- startup list did not see (the list failed, or they were not on disk
-    -- yet) moves here. A failure uses the old document and tells the player.
-    -- Character copies stay on this call until the later batch ticket.
-    queueSaveFailure(Store.MigrateScope(key))
-    local playerDoc, unread, problem, split = Store.ReadScopeTree(key)
-    queueLoadNotice(unread, problem)
-    presentLoadNotices()
-    local alerts = {}
-    charScope = { key = key, displayName = playerIdentity:DisplayName(), doc = playerDoc, alerts = alerts }
-    if split then
-        if Store.DiskMigrationBusy() then
-            charLoadPending = true
-        else
-            queueCharacterLoads()
-        end
+    -- yet) is enqueued here. If that copy is already in the batch, wait.
+    Store.MigrateScope(key)
+    charScope = {
+        key = key,
+        displayName = playerIdentity:DisplayName(),
+        doc = Store.Empty(),
+        alerts = {},
+    }
+    if Store.DiskMigrationBusy() then
+        charLoadPending = true
+        return {}
     end
+    armCharacterScope()
     return {}
 end)
 
--- Budget on before the list, so startup only enqueues the global copy.
+-- Budget on before the list, so startup only enqueues the copies.
 -- Decode and the split-key writes wait for later logic ticks.
 Store.EnableWriteBudget()
 
--- List keys, then move global and every numeric character scope. A character
--- that does not fit is only logged here. The dialog waits until that scope is armed.
+-- List keys, then enqueue global, presets, and every numeric character
+-- scope. A character that does not fit is only logged here. The dialog
+-- waits until that scope is armed.
 local migrationFailures = Store.MigrateListed()
 for _, fail in ipairs(migrationFailures) do
     if fail.identity == "global" then
         queueSaveFailure(fail)
     end
 end
--- The library does not need the key list. An index that does not fit is
--- queued here and shown when the shell opens. The legacy value is not written.
-queueSaveFailure(Presets.Migrate())
 
 if Store.DiskMigrationBusy() then
     globalLoadPending = true

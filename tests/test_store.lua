@@ -3212,6 +3212,393 @@ function TestStore:testAnUnfinishedCopyRetriesOnTheNextStartup()
     luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
 end
 
+--- Queued disk migration of presets and character Buckets (#203).
+-- Job order is global, then presets, then each numeric character key.
+
+local function legacyScope(name)
+    return LibNodeGraph.Json.Default.encode({
+        version = 2,
+        entries = { {
+            id = 1,
+            kind = "alert",
+            name = name,
+            enabled = true,
+            graph = { version = 1, nodes = {}, connections = {} },
+            layout = {},
+        } },
+    })
+end
+
+local function legacyPresets(id, name)
+    return LibNodeGraph.Json.Default.encode({
+        version = 1,
+        presets = { {
+            id = id,
+            name = name,
+            graph = { version = 1, nodes = {}, connections = {} },
+            layout = {},
+            variables = {},
+        } },
+    })
+end
+
+local function listKeysInOrder(keys)
+    function PersistentDB:IterateEntries(callback)
+        for _, key in ipairs(keys) do
+            callback(key)
+        end
+    end
+end
+
+-- Startup lists keys and enqueues the copies. It does not write split keys.
+-- Pumping finishes global before any preset key, and presets before any
+-- character key.
+function TestStore:testQueuedBatchCopiesGlobalThenPresetsThenCharacters()
+    PersistentDB:SetString("global", legacyScope("Global"))
+    PersistentDB:SetString("presets", legacyPresets(4, "Horn"))
+    PersistentDB:SetString("player_42", legacyScope("Hero"))
+    PersistentDB:SetString("player_7", legacyScope("Alt"))
+    listKeysInOrder({ "global", "player_42", "player_7", "presets" })
+    local globalLegacy = PersistentDB:GetString("global")
+    local presetsLegacy = PersistentDB:GetString("presets")
+    local heroLegacy = PersistentDB:GetString("player_42")
+    Store.EnableWriteBudget()
+
+    local failures = Store.MigrateListed()
+
+    luaunit.assertEquals(failures, {})
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("scope_presets"))
+    luaunit.assertNil(PersistentDB:GetString("scope_player_42"))
+    luaunit.assertTrue(Store.DiskMigrationBusy())
+    local _, total = Store.DiskMigrationProgress()
+    luaunit.assertEquals(total, 4)
+
+    local sawGlobal = false
+    local sawPresets = false
+    local pumps = 0
+    while Store.DiskMigrationBusy() and pumps < 32 do
+        Store.PumpWrites()
+        if PersistentDB:GetString("scope_global") ~= nil then
+            sawGlobal = true
+            if PersistentDB:GetString("scope_presets") == nil then
+                luaunit.assertNil(PersistentDB:GetString("scope_presets_4"))
+                luaunit.assertNil(PersistentDB:GetString("scope_player_42"))
+                luaunit.assertNil(PersistentDB:GetString("scope_player_7"))
+            end
+        end
+        if PersistentDB:GetString("scope_presets") ~= nil then
+            sawPresets = true
+            luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+            if PersistentDB:GetString("scope_player_42") == nil then
+                luaunit.assertNil(PersistentDB:GetString("scope_player_42_alert_1"))
+                luaunit.assertNil(PersistentDB:GetString("scope_player_7"))
+            end
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertTrue(sawGlobal)
+    luaunit.assertTrue(sawPresets)
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+    luaunit.assertEquals(PersistentDB:GetString("global"), globalLegacy)
+    luaunit.assertEquals(PersistentDB:GetString("presets"), presetsLegacy)
+    luaunit.assertEquals(PersistentDB:GetString("player_42"), heroLegacy)
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_presets"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_presets_4"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_player_42"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_player_7"))
+end
+
+-- Payload keys land before the index. A load never lists a preset whose
+-- graph was not written. The legacy `presets` value stays on disk.
+function TestStore:testQueuedPresetCopyWritesPayloadsBeforeTheIndex()
+    PersistentDB:SetString("presets", LibNodeGraph.Json.Default.encode({
+        version = 1,
+        presets = {
+            {
+                id = 4,
+                name = "Horn",
+                graph = { version = 1, nodes = {}, connections = {} },
+                layout = {},
+                variables = {},
+            },
+            {
+                id = 5,
+                name = "Bell",
+                graph = { version = 1, nodes = {}, connections = {} },
+                layout = {},
+                variables = {},
+            },
+        },
+    }))
+    local presetsLegacy = PersistentDB:GetString("presets")
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+
+    local sawIndex = false
+    local pumps = 0
+    while Store.DiskMigrationBusy() and pumps < 16 do
+        Store.PumpWrites()
+        if PersistentDB:GetString("scope_presets") ~= nil then
+            sawIndex = true
+            luaunit.assertNotNil(PersistentDB:GetString("scope_presets_4"))
+            luaunit.assertNotNil(PersistentDB:GetString("scope_presets_5"))
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertTrue(sawIndex)
+    luaunit.assertEquals(PersistentDB:GetString("presets"), presetsLegacy)
+    luaunit.assertNotNil(PersistentDB:GetString("scope_presets"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_presets_4"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_presets_5"))
+end
+
+-- Character alert keys land before that character's scope key. The legacy
+-- `player_<digits>` value stays on disk.
+function TestStore:testQueuedCharacterCopyWritesAlertKeysBeforeTheScope()
+    PersistentDB:SetString("player_42", LibNodeGraph.Json.Default.encode({
+        version = 2,
+        entries = {
+            {
+                id = 1,
+                kind = "alert",
+                name = "alpha",
+                enabled = true,
+                graph = { version = 1, nodes = {}, connections = {} },
+                layout = {},
+            },
+            {
+                id = 2,
+                kind = "alert",
+                name = "beta",
+                enabled = true,
+                graph = { version = 1, nodes = {}, connections = {} },
+                layout = {},
+            },
+        },
+    }))
+    listKeysInOrder({ "player_42" })
+    local heroLegacy = PersistentDB:GetString("player_42")
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+
+    local sawScope = false
+    local pumps = 0
+    while Store.DiskMigrationBusy() and pumps < 16 do
+        Store.PumpWrites()
+        if PersistentDB:GetString("scope_player_42") ~= nil then
+            sawScope = true
+            luaunit.assertNotNil(PersistentDB:GetString("scope_player_42_alert_1"))
+            luaunit.assertNotNil(PersistentDB:GetString("scope_player_42_alert_2"))
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertTrue(sawScope)
+    luaunit.assertEquals(PersistentDB:GetString("player_42"), heroLegacy)
+    luaunit.assertNotNil(PersistentDB:GetString("scope_player_42"))
+end
+
+-- A display-name leftover is not a character Bucket. Listing must not read it.
+function TestStore:testQueuedBatchDoesNotReadADisplayNamePlayerKey()
+    PersistentDB:SetString("global", legacyScope("Global"))
+    PersistentDB:SetString("player_42", legacyScope("Hero"))
+    PersistentDB:SetString("player_ZeZima", legacyScope("Display"))
+    listKeysInOrder({ "global", "player_42", "player_ZeZima" })
+    local displayLegacy = PersistentDB.data.player_ZeZima
+    local innerGet = PersistentDB.GetString
+    function PersistentDB:GetString(key)
+        if key == "player_ZeZima" then error("read a display-name key") end
+        return innerGet(self, key)
+    end
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    pumpDiskMigration(32)
+
+    luaunit.assertEquals(PersistentDB.data.player_ZeZima, displayLegacy)
+    luaunit.assertNil(PersistentDB:GetString("scope_player_ZeZima"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_player_42"))
+end
+
+-- A failed list still enqueues global and presets. The current character
+-- waits until the bucket loader knows the tracking id, then that copy is
+-- enqueued rather than written in the loader call.
+function TestStore:testAFailedKeyListEnqueuesGlobalAndPresetsThenTheLoaderCopy()
+    PersistentDB:SetString("global", legacyScope("Global"))
+    PersistentDB:SetString("presets", legacyPresets(4, "Horn"))
+    PersistentDB:SetString("player_42", legacyScope("Hero"))
+    function PersistentDB:IterateEntries() error("list failed") end
+    Store.EnableWriteBudget()
+
+    luaunit.assertEquals(Store.MigrateListed(), {})
+
+    luaunit.assertTrue(Store.DiskMigrationBusy())
+    local _, total = Store.DiskMigrationProgress()
+    luaunit.assertEquals(total, 2)
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("scope_presets"))
+    luaunit.assertNil(PersistentDB:GetString("scope_player_42"))
+
+    pumpDiskMigration(32)
+
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_presets"))
+    luaunit.assertNil(PersistentDB:GetString("scope_player_42"))
+
+    luaunit.assertNil(Store.MigrateScope("player_42"))
+    luaunit.assertTrue(Store.DiskMigrationBusy())
+    luaunit.assertNil(PersistentDB:GetString("scope_player_42"))
+    luaunit.assertNil(PersistentDB:GetString("scope_player_42_alert_1"))
+
+    pumpDiskMigration(16)
+
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+    luaunit.assertNotNil(PersistentDB:GetString("scope_player_42"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_player_42_alert_1"))
+    luaunit.assertEquals(PersistentDB:GetString("player_42"), legacyScope("Hero"))
+end
+
+-- If listing already queued this character, the loader must not start a
+-- second copy. The split keys stay absent until the batch pumps.
+function TestStore:testTheLoaderWaitsWhenThisCharacterCopyIsAlreadyQueued()
+    PersistentDB:SetString("player_42", legacyScope("Hero"))
+    listKeysInOrder({ "player_42" })
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    luaunit.assertTrue(Store.DiskMigrationBusy())
+    local _, total = Store.DiskMigrationProgress()
+    luaunit.assertEquals(total, 1)
+
+    luaunit.assertNil(Store.MigrateScope("player_42"))
+
+    local _, again = Store.DiskMigrationProgress()
+    luaunit.assertEquals(again, 1)
+    luaunit.assertNil(PersistentDB:GetString("scope_player_42"))
+    luaunit.assertTrue(Store.DiskMigrationBusy())
+
+    pumpDiskMigration(16)
+
+    luaunit.assertNotNil(PersistentDB:GetString("scope_player_42"))
+end
+
+-- One character that does not fit fails that job. Global, presets, and the
+-- next character still copy.
+function TestStore:testAFailedQueuedJobLeavesTheRestOfTheBatchRunning()
+    PersistentDB:SetString("global", legacyScope("Global"))
+    PersistentDB:SetString("presets", legacyPresets(4, "Horn"))
+    PersistentDB:SetString("player_1", LibNodeGraph.Json.Default.encode({
+        version = 2,
+        entries = { {
+            id = 1,
+            kind = "alert",
+            name = "Essay",
+            enabled = true,
+            graph = {
+                version = 1,
+                nodes = { {
+                    id = 1,
+                    type = "fixture.trigger",
+                    controls = { text = incompressible(200000) },
+                } },
+                connections = {},
+            },
+            layout = {},
+        } },
+    }))
+    PersistentDB:SetString("player_2", legacyScope("Horn"))
+    listKeysInOrder({ "global", "presets", "player_1", "player_2" })
+    local essayLegacy = PersistentDB:GetString("player_1")
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    pumpDiskMigration(48)
+
+    local failures = Store.TakeDiskMigrationFailures()
+    luaunit.assertEquals(#failures, 1)
+    luaunit.assertEquals(failures[1].identity, "player_1")
+    luaunit.assertEquals(failures[1].reason, "size")
+    luaunit.assertEquals(failures[1].name, "Essay")
+    luaunit.assertNil(PersistentDB:GetString("scope_player_1"))
+    luaunit.assertEquals(PersistentDB:GetString("player_1"), essayLegacy)
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_presets"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_player_2"))
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+
+    -- The load that later arms that character does not start a second copy
+    -- in this session. The next startup retries.
+    luaunit.assertNil(Store.MigrateScope("player_1"))
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+    luaunit.assertNil(PersistentDB:GetString("scope_player_1"))
+end
+
+-- No character graph is restored until the whole batch has finished.
+function TestStore:testLoadQueueStaysIdleUntilCharacterCopiesFinish()
+    PersistentDB:SetString("global", legacyScope("Global"))
+    PersistentDB:SetString("player_42", legacyScope("Hero"))
+    listKeysInOrder({ "global", "player_42" })
+    WatchdogMigrations.Bind(self.registry)
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    local loaded = Store.ReadScopeTree("player_42")
+    local got = {}
+    Store.QueueAlertLoads("player_42", loaded, function(alert)
+        got[#got + 1] = alert.id
+    end)
+
+    luaunit.assertEquals(Store.PumpAlertLoads(Store.LOADS_PER_TICK), 0)
+    luaunit.assertEquals(got, {})
+
+    pumpDiskMigration(32)
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+    luaunit.assertEquals(got, {})
+
+    loaded = Store.ReadScopeTree("player_42")
+    Store.CancelAlertLoads()
+    Store.QueueAlertLoads("player_42", loaded, function(alert)
+        got[#got + 1] = alert.id
+    end)
+    luaunit.assertEquals(Store.PumpAlertLoads(Store.LOADS_PER_TICK), 1)
+    luaunit.assertEquals(got, { 1 })
+end
+
+-- The first pump of a preset job decodes the library and writes nothing.
+function TestStore:testAPresetDecodeTickWritesNothing()
+    PersistentDB:SetString("presets", legacyPresets(4, "Horn"))
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    local commits = countCommits()
+
+    Store.PumpWrites()
+
+    luaunit.assertEquals(commits.writes, 0)
+    luaunit.assertNil(PersistentDB:GetString("scope_presets"))
+    luaunit.assertNil(PersistentDB:GetString("scope_presets_4"))
+    luaunit.assertTrue(Store.DiskMigrationBusy())
+end
+
+-- The queued library copy stores each saved graph as it sits. Deserialize
+-- waits for the first library load.
+function TestStore:testQueuedPresetCopyDoesNotDeserialize()
+    PersistentDB:SetString("presets", legacyPresets(4, "Horn"))
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    local deserialized = 0
+    local inner = LibNodeGraph.Deserialize
+    LibNodeGraph.Deserialize = function(...)
+        deserialized = deserialized + 1
+        return inner(...)
+    end
+    pumpDiskMigration(16)
+    LibNodeGraph.Deserialize = inner
+
+    luaunit.assertEquals(deserialized, 0)
+    luaunit.assertNotNil(PersistentDB:GetString("scope_presets_4"))
+end
+
 --- Raw string keys used by notices, anchors, prefs, and the transfer note -----
 
 function TestStore:testRawStringRoundTripsOnTheNamedKey()

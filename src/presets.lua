@@ -602,6 +602,70 @@ function Presets.Migrate()
     return nil
 end
 
+-- True when the index is absent and a non-empty legacy library is on disk.
+-- The bytes are not decoded here.
+---@return boolean
+function Presets.NeedsLegacyCopy()
+    bindDb()
+    if not Store.HasDatabase() then return false end
+    local got, text = readString(INDEX_KEY)
+    if not got or (type(text) == "string" and text ~= "") then
+        return false
+    end
+    local legacyGot, legacy = readString(DB_KEY)
+    return legacyGot and type(legacy) == "string" and legacy ~= ""
+end
+
+-- JSON only. Graphs and Layout stay as they sit. Deserialize waits for the
+-- first library load after the copy batch.
+---@return Watchdog.PresetDoc|nil doc
+---@return "unreadable"|"timeout"|nil problem
+function Presets.DecodeLegacyCopy()
+    bindDb()
+    local got, text, getErr = readString(DB_KEY)
+    if not got then
+        report("presets document unreadable, left on disk - " .. tostring(getErr))
+        return nil, "timeout"
+    end
+    if type(text) ~= "string" or text == "" then
+        return nil, "unreadable"
+    end
+    local c = codec()
+    if c == nil then
+        report("presets document unreadable, left on disk - no JSON codec")
+        return nil, "unreadable"
+    end
+    local ok, doc = pcall(function() return c.decode(text) end)
+    if not ok then
+        report("presets document unreadable, left on disk - " .. tostring(doc))
+        return nil, "timeout"
+    end
+    if type(doc) ~= "table" or doc.version ~= DOC_VERSION or type(doc.presets) ~= "table" then
+        report("presets document unreadable, left on disk - " .. tostring(doc))
+        return nil, "unreadable"
+    end
+    for _, preset in ipairs(doc.presets) do
+        if type(preset) == "table" and type(preset.name) == "string" then
+            preset.name = strippedName(preset.name)
+        end
+    end
+    return doc, nil
+end
+
+---@param preset Watchdog.Preset
+---@return boolean
+---@return "size"|"failed"|nil reason
+function Presets.WriteCopiedPayload(preset)
+    return putPayload(preset)
+end
+
+---@param doc Watchdog.PresetDoc
+---@return boolean
+---@return "size"|"failed"|nil reason
+function Presets.WriteCopiedIndex(doc)
+    return putIndex(doc)
+end
+
 ---@param nodeId integer
 ---@param pinName string
 ---@return string
