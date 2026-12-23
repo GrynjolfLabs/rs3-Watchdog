@@ -735,6 +735,15 @@ manager = Manager.new({
         local done, total = Store.DiskMigrationProgress()
         return Store.DiskMigrationBusy(), done, total
     end,
+    writeQueue = function()
+        -- Disk migration keeps its own job counts. After that batch, a queued
+        -- bulk delete or move reports write-queue steps on the same strip.
+        if Store.DiskMigrationBusy() then
+            return false, 0, 0
+        end
+        local done, total = Store.WriteProgress()
+        return Store.WriteBusy(), done, total
+    end,
     -- Parent dialogs to the shell so reload destroys them too.
     windowParent = function()
         return mux ~= nil and mux.rootLayer or nil

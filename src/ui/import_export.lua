@@ -59,6 +59,13 @@ function ImportExport.clearProgress()
     importProgress = nil
 end
 
+-- True while the paste dialog is showing its own save progress. The manager
+-- strip stays off then, so a second modal does not stack on that dialog.
+---@return boolean
+function ImportExport.saving()
+    return importProgress ~= nil
+end
+
 -- PrettyUI's progress control is a disabled Slider. Mount it after Import
 -- queues the disk writes.
 ---@param win any

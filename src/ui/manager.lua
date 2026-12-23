@@ -63,6 +63,7 @@ Manager.__index = Manager
 ---@field onImportJson fun(scopeKey: string, text: string): boolean, Watchdog.ImportReport|string
 ---@field onImportProgress (fun(): integer, integer)|nil  # done, total while a queued import saves
 ---@field diskMigration (fun(): boolean, integer, integer)|nil  # busy, finished jobs, jobs queued
+---@field writeQueue (fun(): boolean, integer, integer)|nil  # busy, finished steps, steps queued
 ---@field windowParent fun(): any|nil  # parent Layer for Dialogs (mux.rootLayer - plugin-owned)
 
 ---@param opts Watchdog.ManagerOpts|nil
@@ -85,6 +86,7 @@ function Manager.new(opts)
         onImportJson = opts and opts.onImportJson,
         onImportProgress = opts and opts.onImportProgress,
         diskMigration = opts and opts.diskMigration,
+        writeQueue = opts and opts.writeQueue,
         windowParent = opts and opts.windowParent,
         activeScope = nil,          -- nil ⇒ first scope (Global)
         moveMode = false,
@@ -129,21 +131,40 @@ function Manager:_diskMigrationState()
     return busy == true, tonumber(done) or 0, tonumber(total) or 0
 end
 
----@return boolean
-function Manager:ActionsBlocked()
-    local busy = self:_diskMigrationState()
-    return busy
+---@return boolean busy
+---@return integer done
+---@return integer total
+function Manager:_writeQueueState()
+    if self.writeQueue == nil then return false, 0, 0 end
+    local ok, busy, done, total = pcall(self.writeQueue)
+    if not ok then return false, 0, 0 end
+    return busy == true, tonumber(done) or 0, tonumber(total) or 0
 end
 
--- Nil when the copy is idle. The manager shows this line and a disabled
--- slider of finished jobs over jobs queued.
+---@return boolean
+function Manager:ActionsBlocked()
+    local migrating = self:_diskMigrationState()
+    if migrating then return true end
+    local queued = self:_writeQueueState()
+    return queued
+end
+
+-- Nil when the copy and the write queue are idle. The manager shows this
+-- line and a disabled slider. Disk migration counts finished jobs over jobs
+-- queued. A later bulk delete or move counts write-queue steps.
 ---@return string|nil message
 ---@return integer|nil done
 ---@return integer|nil total
 function Manager:DiskMigrationNotice()
-    local busy, done, total = self:_diskMigrationState()
-    if not busy then return nil end
-    return DISK_MIGRATION_MESSAGE, done, total
+    local migrating, jobsDone, jobsTotal = self:_diskMigrationState()
+    if migrating then
+        return DISK_MIGRATION_MESSAGE, jobsDone, jobsTotal
+    end
+    -- Import already shows progress on the paste dialog.
+    if ImportExport.saving() then return nil end
+    local queued, stepsDone, stepsTotal = self:_writeQueueState()
+    if not queued then return nil end
+    return DISK_MIGRATION_MESSAGE, stepsDone, stepsTotal
 end
 
 --- Pure logic: scopes ---------------------------------------------------------------------
@@ -693,8 +714,8 @@ function Manager:_signature()
         tostring(self.selectVersion),
         tostring(self:ActionsBlocked()),
     }
-    local _, done, total = self:_diskMigrationState()
-    parts[#parts + 1] = tostring(done) .. "/" .. tostring(total)
+    local _, done, total = self:DiskMigrationNotice()
+    parts[#parts + 1] = tostring(done or 0) .. "/" .. tostring(total or 0)
     for _, scope in ipairs(self:ScopeList()) do
         local entries = (scope.doc or {}).entries or {}
         parts[#parts + 1] = scope.key .. ":" .. (scope.label or "") .. ":" .. tostring(#entries)
@@ -1545,7 +1566,7 @@ function Manager:_rebuild()
     self:_mountMigrationStrip()
 
     local treeTop = Theme.ManagerTreeTop()
-    if self:ActionsBlocked() then
+    if self:DiskMigrationNotice() ~= nil then
         treeTop = treeTop + Theme.MANAGER_MIGRATION_H
     end
     self.treeTop = treeTop
