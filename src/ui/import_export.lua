@@ -5,6 +5,7 @@ local Dialog = require("src/ui/dialog")
 local Theme = require("src/ui/theme")
 local ChatPermission = require("src/nodes/chat_permission")
 local ChatPermissionNotice = require("src/ui/chat_permission_notice")
+local Store = require("src/store")
 
 local ImportExport = {}
 
@@ -13,14 +14,12 @@ local ImportExport = {}
 ---@param ok boolean
 ---@param detail string|nil
 function ImportExport.noteTransfer(kind, ok, detail)
-    if PersistentDB == nil then return end
+    if not Store.HasDatabase() then return end
     local text = string.format(
         "%s\tok=%s\t%s", kind, tostring(ok), tostring(detail):sub(1, 500))
     -- No dialog: a transfer note is not a scope save.
-    local setOk, stored = pcall(function()
-        return PersistentDB:SetString("transfer_last", text)
-    end)
-    if (not setOk or stored ~= true) and log ~= nil then
+    local setOk, stored = Store.WriteString("transfer_last", text)
+    if not setOk and log ~= nil then
         log("Watchdog: transfer note could not be saved - " .. tostring(stored))
     end
 end

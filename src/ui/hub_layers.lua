@@ -11,6 +11,7 @@
 -- the panel is only the buttons.
 
 local Notices = require("src/notices")
+local Store = require("src/store")
 
 local SETTINGS_EVENT = "watchdog.settings_layer"
 local CONTENT_EVENT = "watchdog.content_layer"
@@ -80,22 +81,17 @@ local function defaultShellKeys()
 end
 
 local function readString(key)
-    if PersistentDB == nil then return nil end
-    local text
-    local ok = pcall(function()
-        text = PersistentDB:GetString(key)
-    end)
-    if ok and type(text) == "string" then return text end
+    if not Store.HasDatabase() then return nil end
+    local got, text = Store.ReadString(key)
+    if got and type(text) == "string" then return text end
     return nil
 end
 
 local function writeString(key, value)
-    if PersistentDB == nil then return end
+    if not Store.HasDatabase() then return end
     -- No dialog: shell prefs are not a scope save.
-    local setOk, stored = pcall(function()
-        return PersistentDB:SetString(key, value)
-    end)
-    if not setOk or stored ~= true then
+    local setOk, stored = Store.WriteString(key, value)
+    if not setOk then
         if log ~= nil then
             log("Watchdog: could not save " .. tostring(key) .. " - " .. tostring(stored))
         end

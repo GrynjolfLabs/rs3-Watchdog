@@ -65,23 +65,20 @@ local objectMarkerCapture = ObjectMarkerCapture.new()
 local TOAST_ANCHOR_KEY = "watchdog_toast_anchor"
 local toast = ToastStack.new(effects, {
     Load = function()
-        if PersistentDB == nil or LibNodeGraph == nil or LibNodeGraph.Json == nil then return nil end
-        local text
-        pcall(function() text = PersistentDB:GetString(TOAST_ANCHOR_KEY) end)
-        if type(text) ~= "string" or text == "" then return nil end
+        if not Store.HasDatabase() or LibNodeGraph == nil or LibNodeGraph.Json == nil then return nil end
+        local got, text = Store.ReadString(TOAST_ANCHOR_KEY)
+        if not got or type(text) ~= "string" or text == "" then return nil end
         local ok, pos = pcall(function() return LibNodeGraph.Json.Default.decode(text) end)
         if ok then return pos end
         return nil
     end,
     Save = function(pos)
-        if PersistentDB == nil or LibNodeGraph == nil or LibNodeGraph.Json == nil then return end
+        if not Store.HasDatabase() or LibNodeGraph == nil or LibNodeGraph.Json == nil then return end
         local ok, text = pcall(function() return LibNodeGraph.Json.Default.encode(pos) end)
         if ok and text ~= nil then
             -- No dialog: a toast anchor is not a scope save.
-            local setOk, stored = pcall(function()
-                return PersistentDB:SetString(TOAST_ANCHOR_KEY, text)
-            end)
-            if (not setOk or stored ~= true) and log ~= nil then
+            local setOk, stored = Store.WriteString(TOAST_ANCHOR_KEY, text)
+            if not setOk and log ~= nil then
                 log("Watchdog: toast anchor could not be saved - " .. tostring(stored))
             end
         end
