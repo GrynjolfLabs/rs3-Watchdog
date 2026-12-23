@@ -124,7 +124,7 @@ _Avoid_: Positions (as a concept name), coordinates, placement, arrangement
 
 **Store**:
 Watchdog's persistence backend (`store.lua`): saves and restores alerts via `PersistentDB`.
-LibNodeGraph never persists (it owns only tables/strings, ADR-0007); the Store is the consumer
+Every PersistentDB read and write goes through the Store. LibNodeGraph never persists (it owns only tables/strings, ADR-0007); the Store is the consumer
 half. It bundles the engine's serialized structure with the UI-only Layout into each alert
 **Entry**. The Store writes the scope tree apart from each Alert's graph and Layout
 ([ADR 0022](docs/adr/0022-alert-graphs-are-their-own-keys.md)). See Bucket.
@@ -456,6 +456,10 @@ The per-Scope `PersistentDB` key holding one Scope's tree. Callers pass `global`
 a per-Entry field: changing an Entry's Scope moves its subtree across keys (#75, #77, #81).
 Buckets stored under a display name are not read.
 _Avoid_: Store slot, namespace, table; "partition" (that names the concept — see Scope)
+
+**Disk migration**:
+The one-shot copy of a legacy Scope document, or of the legacy Preset library, onto the split keys. The copy writes each saved graph and Layout as they sit in that document. Deserialize waits for the load queue. No alert load starts until every queued copy has finished. A Scope stays unarmed until its copy has finished. The legacy bytes stay on disk. An unfinished copy, including a decode that hits the client's time limit, is retried on the next startup.
+_Avoid_: data migration, graph migration, Deserialize migration (those rewrite a saved graph on load)
 
 **Tracking ID**:
 The per-character id from `Player.GetTrackingID`. It is the character Bucket's key, used character for character. Watchdog requires the trackingAccess permission to read it. A rename does not change it. Logged out, or an empty id while in game, means there is no character Bucket.
