@@ -2569,4 +2569,110 @@ function TestStore:testATreeEditWhileTheNewScopeKeyIsAbsentStoresEveryAlert()
     luaunit.assertEquals(again.entries[1].graph.nodes[1].type, "fixture.trigger")
 end
 
+--- Raw string keys used by notices, anchors, prefs, and the transfer note -----
+
+function TestStore:testRawStringRoundTripsOnTheNamedKey()
+    luaunit.assertTrue(Store.HasDatabase())
+    luaunit.assertTrue(Store.WriteString("watchdog_seen_notices", "[\"editor-tips\"]"))
+
+    local got, text = Store.ReadString("watchdog_seen_notices")
+    luaunit.assertTrue(got)
+    luaunit.assertEquals(text, "[\"editor-tips\"]")
+    luaunit.assertEquals(PersistentDB:GetString("watchdog_seen_notices"), "[\"editor-tips\"]")
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+end
+
+function TestStore:testRawStringWriteFalseLeavesThePreviousBytes()
+    PersistentDB:SetString("transfer_last", "export\tok=true\told")
+    function PersistentDB:SetString()
+        return false
+    end
+
+    local ok, stored = Store.WriteString("transfer_last", "import\tok=true\tnew")
+    luaunit.assertFalse(ok)
+    luaunit.assertEquals(stored, false)
+    luaunit.assertEquals(PersistentDB.data.transfer_last, "export\tok=true\told")
+end
+
+function TestStore:testMissingDatabaseIsNotASuccessfulRawRead()
+    PersistentDB = nil
+    luaunit.assertFalse(Store.HasDatabase())
+    local got, text, err = Store.ReadString("watchdog_shell_key")
+    luaunit.assertFalse(got)
+    luaunit.assertNil(text)
+    luaunit.assertEquals(err, "no PersistentDB")
+    luaunit.assertFalse(Store.WriteString("watchdog_shell_key", "[66]"))
+end
+
+function TestStore:testDatabaseIdentityChangesWhenTheDatabaseIsReplaced()
+    local first = Store.DatabaseIdentity()
+    PersistentDB = newFakePersistentDB()
+    luaunit.assertNotEquals(Store.DatabaseIdentity(), first)
+end
+
+function TestStore:testDeleteStringRemovesTheNamedKey()
+    PersistentDB:SetString("scope_presets_3", "payload")
+    luaunit.assertTrue(Store.DeleteString("scope_presets_3"))
+    luaunit.assertNil(PersistentDB:GetString("scope_presets_3"))
+end
+
+local function pluginRoot()
+    local source = debug.getinfo(1, "S").source
+    local path = (source:match("^@(.*)$") or ""):gsub("\\", "/")
+    local root = path:match("^(.*)/tests/test_store%.lua$")
+    if root ~= nil then return root .. "/" end
+    -- `lua tests/run.lua` records the test as tests/test_store.lua.
+    if path:match("^tests/test_store%.lua$") then return "./" end
+    return ""
+end
+
+local function listPluginLua(root)
+    local files = { root .. "main.lua" }
+    local cmd
+    if package.config:sub(1, 1) == "\\" then
+        cmd = 'dir /s /b "' .. root:gsub("/", "\\") .. 'src\\*.lua"'
+    else
+        cmd = 'find "' .. root .. 'src" -name "*.lua"'
+    end
+    local pipe = assert(io.popen(cmd, "r"))
+    for line in pipe:lines() do
+        if line ~= "" then files[#files + 1] = line end
+    end
+    pipe:close()
+    return files
+end
+
+-- Comments and log strings may still name PersistentDB. A call or a nil check
+-- outside the Store is the ownership break.
+local function usesPersistentDB(text)
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+        local code = line:gsub("%-%-.*", "")
+        code = code:gsub('"[^"]*"', '""'):gsub("'[^']*'", "''")
+        if code:find("PersistentDB") then
+            return true
+        end
+    end
+    return false
+end
+
+function TestStore:testOnlyTheStoreUsesPersistentDB()
+    local root = pluginRoot()
+    luaunit.assertNotEquals(root, "")
+    local offenders = {}
+    for _, path in ipairs(listPluginLua(root)) do
+        local normalized = path:gsub("\\", "/")
+        if not normalized:find("/src/store.lua", 1, true) and not normalized:find("src/store.lua", 1, true) then
+            local file = assert(io.open(path, "rb"))
+            local text = file:read("*a")
+            file:close()
+            if usesPersistentDB(text) then
+                offenders[#offenders + 1] = normalized
+            end
+        end
+    end
+    luaunit.assertEquals(offenders, {})
+end
+
 return TestStore
+
+

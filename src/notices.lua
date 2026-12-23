@@ -5,6 +5,7 @@
 -- does not return on every open. The next load reads the database again.
 
 local ReleaseNotes = require("src/release_notes")
+local Store = require("src/store")
 
 ---@class Watchdog.ReleaseNoteImage
 ---@field image string path under resources/images, without the extension
@@ -116,15 +117,12 @@ function Notices:Load()
     self.seen = {}
     self.canWrite = false
 
-    if PersistentDB == nil then
+    if not Store.HasDatabase() then
         report("seen notices unreadable - no PersistentDB")
         return
     end
 
-    local text
-    local got, getErr = pcall(function()
-        text = PersistentDB:GetString(Notices.KEY)
-    end)
+    local got, text, getErr = Store.ReadString(Notices.KEY)
     if not got then
         report("seen notices unreadable - " .. tostring(getErr))
         return
@@ -162,7 +160,7 @@ function Notices:Save()
     if not self.canWrite then
         return false, "seen notices were not written"
     end
-    if PersistentDB == nil then
+    if not Store.HasDatabase() then
         return false, "seen notices were not written"
     end
     local encodedOk, text = pcall(function()
@@ -171,10 +169,8 @@ function Notices:Save()
     if not encodedOk or type(text) ~= "string" then
         return false, text
     end
-    local setOk, stored = pcall(function()
-        return PersistentDB:SetString(Notices.KEY, text)
-    end)
-    if not setOk or stored ~= true then
+    local storedOk, stored = Store.WriteString(Notices.KEY, text)
+    if not storedOk then
         return false, stored
     end
     return true

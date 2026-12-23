@@ -652,6 +652,54 @@ end
 
 --- persistentdb I/O -----------------------------------------------------------------------
 
+-- Callers that used to talk to PersistentDB read and write raw strings here.
+-- Encoding stays with the caller. A missing database is not a successful read.
+---@return boolean
+function Store.HasDatabase()
+    return PersistentDB ~= nil
+end
+
+-- Tests replace the database object. A new identity drops a frozen unreadable index.
+---@return any
+function Store.DatabaseIdentity()
+    return PersistentDB
+end
+
+---@param key string
+---@return boolean got
+---@return string|nil text
+---@return any err
+function Store.ReadString(key)
+    if PersistentDB == nil then return false, nil, "no PersistentDB" end
+    local text
+    local got, err = pcall(function() text = PersistentDB:GetString(key) end)
+    if not got then return false, nil, err end
+    return true, text, nil
+end
+
+-- True only when SetString returns true. The second value is the throw or the
+-- SetString return, so a caller can keep its own log line.
+---@param key string
+---@param value string
+---@return boolean
+---@return any stored
+function Store.WriteString(key, value)
+    if PersistentDB == nil then return false, "no PersistentDB" end
+    local ok, stored = pcall(function() return PersistentDB:SetString(key, value) end)
+    if not ok then return false, stored end
+    return stored == true, stored
+end
+
+---@param key string
+---@return boolean
+---@return any deleted
+function Store.DeleteString(key)
+    if PersistentDB == nil then return false, "no PersistentDB" end
+    local ok, deleted = pcall(function() return PersistentDB:Delete(key) end)
+    if not ok then return false, deleted end
+    return deleted == true, deleted
+end
+
 ---@param doc Watchdog.Bucket
 ---@return string|nil  # the JSON text, or nil if no codec is available / encoding failed
 function Store.Encode(doc)
