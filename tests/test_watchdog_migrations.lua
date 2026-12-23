@@ -87,6 +87,7 @@ function TestWatchdogMigrations:setUp()
 end
 
 function TestWatchdogMigrations:tearDown()
+    Store.ResetWriteQueue()
     WatchdogMigrations.Bind(nil)
     PersistentDB = nil
 end
