@@ -120,13 +120,17 @@ function Manager.new(opts)
 end
 
 local DISK_MIGRATION_MESSAGE = "Alerts are being moved."
+local WRITE_QUEUE_MESSAGE = "Alerts are being saved."
 
+-- busy, finished, total from a host callback. A missing or throwing
+-- callback is idle, so a bad host cannot freeze the manager.
+---@param callback (fun(): boolean, integer, integer)|nil
 ---@return boolean busy
 ---@return integer done
 ---@return integer total
-function Manager:_diskMigrationState()
-    if self.diskMigration == nil then return false, 0, 0 end
-    local ok, busy, done, total = pcall(self.diskMigration)
+local function busyProgress(callback)
+    if callback == nil then return false, 0, 0 end
+    local ok, busy, done, total = pcall(callback)
     if not ok then return false, 0, 0 end
     return busy == true, tonumber(done) or 0, tonumber(total) or 0
 end
@@ -134,11 +138,15 @@ end
 ---@return boolean busy
 ---@return integer done
 ---@return integer total
+function Manager:_diskMigrationState()
+    return busyProgress(self.diskMigration)
+end
+
+---@return boolean busy
+---@return integer done
+---@return integer total
 function Manager:_writeQueueState()
-    if self.writeQueue == nil then return false, 0, 0 end
-    local ok, busy, done, total = pcall(self.writeQueue)
-    if not ok then return false, 0, 0 end
-    return busy == true, tonumber(done) or 0, tonumber(total) or 0
+    return busyProgress(self.writeQueue)
 end
 
 ---@return boolean
@@ -155,7 +163,7 @@ end
 ---@return string|nil message
 ---@return integer|nil done
 ---@return integer|nil total
-function Manager:DiskMigrationNotice()
+function Manager:ProgressNotice()
     local migrating, jobsDone, jobsTotal = self:_diskMigrationState()
     if migrating then
         return DISK_MIGRATION_MESSAGE, jobsDone, jobsTotal
@@ -164,7 +172,7 @@ function Manager:DiskMigrationNotice()
     if ImportExport.saving() then return nil end
     local queued, stepsDone, stepsTotal = self:_writeQueueState()
     if not queued then return nil end
-    return DISK_MIGRATION_MESSAGE, stepsDone, stepsTotal
+    return WRITE_QUEUE_MESSAGE, stepsDone, stepsTotal
 end
 
 --- Pure logic: scopes ---------------------------------------------------------------------
@@ -714,7 +722,7 @@ function Manager:_signature()
         tostring(self.selectVersion),
         tostring(self:ActionsBlocked()),
     }
-    local _, done, total = self:DiskMigrationNotice()
+    local _, done, total = self:ProgressNotice()
     parts[#parts + 1] = tostring(done or 0) .. "/" .. tostring(total or 0)
     for _, scope in ipairs(self:ScopeList()) do
         local entries = (scope.doc or {}).entries or {}
@@ -1060,7 +1068,26 @@ function Manager:_ensureTabs()
     end
     self.tabs = tabs
     self.tabsScopeSig = sig
+    self:_syncBlockedTabs()
     return true
+end
+
+-- Tabs:SetDisabled(index, disabled) is per tab. Disable the inactive tabs
+-- first so disabling the active tab does not jump to another still-enabled tab.
+---@return nil
+function Manager:_syncBlockedTabs()
+    if self.tabs == nil or self.tabs.SetDisabled == nil then return end
+    local blocked = self:ActionsBlocked()
+    local scopes = self:ScopeList()
+    local active = self:_activeScopeIndex()
+    for i = 1, #scopes do
+        if i ~= active then
+            pcall(function() self.tabs:SetDisabled(i, blocked) end)
+        end
+    end
+    if active ~= nil then
+        pcall(function() self.tabs:SetDisabled(active, blocked) end)
+    end
 end
 
 -- One view for the life of the mount. Rebuilding rows must not jump the scrollbar
@@ -1139,6 +1166,8 @@ function Manager:IsMounted()
     return self.tabs ~= nil
 end
 
+--- Tear down the manager progress line and slider.
+---@return nil
 function Manager:_destroyMigrationStrip()
     local label = self.migrationLabel
     local slider = self.migrationSlider
@@ -1167,8 +1196,10 @@ local function migrationProgressLabel(done, total)
     return string.format("%d of %d", done, total)
 end
 
+--- Mount the manager progress line and disabled slider when a batch is open.
+---@return nil
 function Manager:_mountMigrationStrip()
-    local message, done, total = self:DiskMigrationNotice()
+    local message, done, total = self:ProgressNotice()
     if message == nil or self.layoutHost == nil then return end
     local y = Theme.MANAGER_TAB_BASELINE + 8 + Theme.MANAGER_TOOLBAR_H + 4
     pcall(function()
@@ -1194,8 +1225,10 @@ function Manager:_mountMigrationStrip()
     end)
 end
 
+--- Update the progress line and slider while a batch is still open.
+---@return nil
 function Manager:RefreshDiskMigrationProgress()
-    local message, done, total = self:DiskMigrationNotice()
+    local message, done, total = self:ProgressNotice()
     if message == nil then return end
     if self.migrationLabel ~= nil then
         self.migrationLabel.content = message .. " " .. migrationProgressLabel(done, total)
@@ -1276,7 +1309,8 @@ end
 ---@param checked boolean
 ---@param onPress fun()
 ---@param onScrollWheel (fun(component: any, delta: number): boolean)|nil
-local function mountCheckbox(parent, cellW, checked, onPress, onScrollWheel)
+---@param disabled boolean|nil
+local function mountCheckbox(parent, cellW, checked, onPress, onScrollWheel, disabled)
     local cellH = Theme.MANAGER_ROW_H
     local cell = ui.Layer.new(parent)
     cell:SetSize(cellW, cellH)
@@ -1297,6 +1331,7 @@ local function mountCheckbox(parent, cellW, checked, onPress, onScrollWheel)
     item.row:SetSize(hitSize, hitSize)
     item.box:SetPos(7, 7)
     item.label.hidden = true
+    if disabled and check.SetDisabled ~= nil then check:SetDisabled(true) end
     return check
 end
 
@@ -1344,6 +1379,7 @@ end
 
 ---@param id integer
 function Manager:_onDeletePress(id)
+    if self:ActionsBlocked() then return end
     self:_openConfirm({
         title = DELETE_CONFIRM_TITLE,
         confirmLabel = DELETE_CONFIRM_LABEL,
@@ -1514,6 +1550,7 @@ function Manager:_mountBulkActions(y)
     end
     specs[#specs + 1] = { "Export", function() self:BulkExport(ids) end, id.Sprite.RS3_ICON_EXTERNAL_LINK_24PX_2 }
     specs[#specs + 1] = { "Delete", function()
+        if self:ActionsBlocked() then return end
         self:_openConfirm({
             title = DELETE_CONFIRM_TITLE,
             confirmLabel = DELETE_CONFIRM_LABEL,
@@ -1541,6 +1578,9 @@ function Manager:_mountBulkActions(y)
         end)
         if btn ~= nil then
             if spriteID then addButtonIcon(btn, spriteID) end
+            if self:ActionsBlocked() and btn.SetDisabled ~= nil then
+                pcall(function() btn:SetDisabled(true) end)
+            end
             self.bulkBarButtons[#self.bulkBarButtons + 1] = btn
         end
         right = right - gap
@@ -1566,9 +1606,10 @@ function Manager:_rebuild()
     self:_mountMigrationStrip()
 
     local treeTop = Theme.ManagerTreeTop()
-    if self:DiskMigrationNotice() ~= nil then
+    if self:ProgressNotice() ~= nil then
         treeTop = treeTop + Theme.MANAGER_MIGRATION_H
     end
+    self:_syncBlockedTabs()
     self.treeTop = treeTop
 
     -- SimpleView owns scrolling. Native ComponentCollection.scrollable is read-only;
@@ -1657,7 +1698,7 @@ function Manager:_rebuild()
         self.rowSpriteButtons[#self.rowSpriteButtons + 1] = mountCheckbox(rowPanel, Theme.MANAGER_ENABLE_W, row.enabled, function()
             self:ToggleEnabled(capturedRow.id)
             self:_rebuild()
-        end, onWheel)
+        end, onWheel, self:ActionsBlocked())
 
         -- Illegal moves stay mounted, disabled.
         if self.moveMode then
@@ -1665,17 +1706,17 @@ function Manager:_rebuild()
                 rowPanel, "ARROW_UP", function()
                     self:ReorderSibling(capturedRow.id, -1)
                     self:_rebuild()
-                end, Theme.MANAGER_REORDER_W, not canUp, "Move up", onWheel)
+                end, Theme.MANAGER_REORDER_W, self:ActionsBlocked() or not canUp, "Move up", onWheel)
             self.rowSpriteButtons[#self.rowSpriteButtons + 1] = mountRowSprite(
                 rowPanel, "ARROW_DOWN", function()
                     self:ReorderSibling(capturedRow.id, 1)
                     self:_rebuild()
-                end, Theme.MANAGER_REORDER_W, not canDown, "Move down", onWheel)
+                end, Theme.MANAGER_REORDER_W, self:ActionsBlocked() or not canDown, "Move down", onWheel)
             self.rowSpriteButtons[#self.rowSpriteButtons + 1] = mountRowSprite(
                 rowPanel, "ARROW_LEFT", function()
                     self:Lift(capturedRow.id)
                     self:_rebuild()
-                end, Theme.MANAGER_REORDER_W, not canLift, "Move out of group", onWheel)
+                end, Theme.MANAGER_REORDER_W, self:ActionsBlocked() or not canLift, "Move out of group", onWheel)
         end
 
         -- Nesting indent: empty Panel so horizontal auto-layout shifts the name button right.
@@ -1708,26 +1749,30 @@ function Manager:_rebuild()
         titleButton.content.alignHorizontal = ui.AlignMode.TOPLEFT
         titleButton.content:SetPos(10, 0)
         titleButton.content:SetSize(-20, 0, 1.0, 1.0)
+        if self:ActionsBlocked() and titleButton.SetDisabled ~= nil then
+            titleButton:SetDisabled(true)
+        end
         self.rowSpriteButtons[#self.rowSpriteButtons + 1] = titleButton
         self.rowSpriteButtons[#self.rowSpriteButtons + 1] = mountCheckbox(rowPanel, Theme.MANAGER_SELECT_W, self.selected[row.id], function()
             self:ToggleSelection(capturedRow.id, isShiftDown())
             self:_rebuild()
-        end, onWheel)
+        end, onWheel, self:ActionsBlocked())
 
+        local rowBlocked = self:ActionsBlocked()
         self.rowSpriteButtons[#self.rowSpriteButtons + 1] = mountRowSprite(
             rowPanel, "PENCIL", function()
             self:_openRename(capturedRow.id)
-        end, Theme.MANAGER_ACT_W, false, "Rename", onWheel)
+        end, Theme.MANAGER_ACT_W, rowBlocked, "Rename", onWheel)
 
         self.rowSpriteButtons[#self.rowSpriteButtons + 1] = mountRowSprite(
             rowPanel, "EXPORT", function()
             self:ExportRow(capturedRow.id)
-        end, Theme.MANAGER_ACT_W, false, "Export", onWheel)
+        end, Theme.MANAGER_ACT_W, rowBlocked, "Export", onWheel)
 
         self.rowSpriteButtons[#self.rowSpriteButtons + 1] = mountRowSprite(
             rowPanel, "TRASH", function()
             self:_onDeletePress(capturedRow.id)
-        end, Theme.MANAGER_ACT_W, false, "Delete", onWheel)
+        end, Theme.MANAGER_ACT_W, rowBlocked, "Delete", onWheel)
     end
 
     if not self.visible then

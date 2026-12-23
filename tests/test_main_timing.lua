@@ -54,7 +54,7 @@ end
 function TestMainTiming:tearDown()
     require("src/watchdog_migrations").Bind(nil)
     if Watchdog and Watchdog.Stop then Watchdog.Stop() end
-    require("src/store").ResetWriteQueue()
+    Store.ResetWriteQueue()
     for _, name in ipairs(globals) do _G[name] = self.saved[name] end
 end
 

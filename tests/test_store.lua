@@ -3161,6 +3161,27 @@ function TestStore:testAQueuedDecodeTimeoutLeavesScopeGlobalAbsent()
     luaunit.assertFalse(Store.DiskMigrationBusy())
 end
 
+-- Invalid JSON is an unreadable legacy document, not a decode timeout.
+-- The copy logs, creates no new key, and does not record a failed copy.
+function TestStore:testQueuedInvalidJsonOnALegacyScopeDoesNotCreateTheNewKey()
+    local legacy = "{not-a-document"
+    PersistentDB:SetString("global", legacy)
+    local lines = {}
+    log = function(message) lines[#lines + 1] = tostring(message) end
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    pumpDiskMigration()
+    log = nil
+
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertEquals(Store.TakeDiskMigrationFailures(), {})
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+    local joined = table.concat(lines, "\n")
+    luaunit.assertStrContains(joined, "unreadable")
+    luaunit.assertNil(joined:find("could not migrate", 1, true))
+end
+
 -- Shutdown drains what it can. A short leftover copy still lands.
 function TestStore:testFlushWritesDrainsAQueuedGlobalCopy()
     local doc = Store.Empty()

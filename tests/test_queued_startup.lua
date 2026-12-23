@@ -108,7 +108,7 @@ function TestQueuedStartup:testStartupEnqueuesGlobalCopyWithoutWritingSplitKeys(
     luaunit.assertNil(PersistentDB:GetString("scope_global_alert_1"))
     luaunit.assertTrue(Store.DiskMigrationBusy())
     luaunit.assertTrue(Watchdog.manager:ActionsBlocked())
-    local message, done, total = Watchdog.manager:DiskMigrationNotice()
+    local message, done, total = Watchdog.manager:ProgressNotice()
     luaunit.assertStrContains(message, "moved")
     luaunit.assertEquals({ done, total }, { 0, 1 })
     luaunit.assertEquals(#Watchdog.editor.runtime.alerts, 0)
@@ -371,4 +371,21 @@ function TestQueuedStartup:testAFailedOtherCharacterCopyIsALogLineUntilThatBucke
         names[alert.name] = alert.bucketKey
     end
     luaunit.assertNil(names.Essay)
+end
+
+-- Invalid JSON is unreadable, not a failed copy. The new key stays absent
+-- and startup does not treat it as a decode timeout.
+function TestQueuedStartup:testInvalidJsonOnALegacyScopeDoesNotCreateTheNewKey()
+    local legacy = "{not-a-document"
+    local lines = {}
+    log = function(message) lines[#lines + 1] = tostring(message) end
+    self:reload({ global = legacy })
+    self:pumpUntilIdle(8)
+    log = nil
+
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertEquals(Store.TakeDiskMigrationFailures(), {})
+    local joined = table.concat(lines, "\n")
+    luaunit.assertNil(joined:find("could not migrate", 1, true))
 end

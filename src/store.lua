@@ -1431,8 +1431,7 @@ end
 local function newScopeAbsent(identity)
     local key = scopeStorageKey(identity)
     if key == nil or PersistentDB == nil or scopeIsFrozen(key) then return false end
-    local text
-    local got = pcall(function() text = PersistentDB:GetString(key) end)
+    local got, text = Store.ReadString(key)
     if not got then return false end
     return type(text) ~= "string" or text == ""
 end
@@ -1444,8 +1443,7 @@ end
 ---@return { identity: string, reason: "size"|"failed", name: string|nil }|nil
 local function migrateIdentity(identity)
     if not legacyIdentity(identity) or not newScopeAbsent(identity) then return nil end
-    local text
-    local got = pcall(function() text = PersistentDB:GetString(identity) end)
+    local got, text = Store.ReadString(identity)
     if not got or type(text) ~= "string" or text == "" then return nil end
     -- Bytes that do not decode are not an empty tree. Creating the new key
     -- would hide them, and the next startup would not try again.
@@ -1480,8 +1478,7 @@ local function emptyWriteGuard(identity, doc)
     if not newScopeAbsent(identity) or not legacyIdentity(identity) then
         return false, false
     end
-    local text
-    local got = pcall(function() text = PersistentDB:GetString(identity) end)
+    local got, text = Store.ReadString(identity)
     if not got then return true, false end
     if type(text) ~= "string" or text == "" then
         local hasEntries = type(doc.entries) == "table" and #doc.entries > 0
@@ -1603,8 +1600,7 @@ end
 ---@return boolean
 local function diskCopyNeeded(identity)
     if not legacyIdentity(identity) or not newScopeAbsent(identity) then return false end
-    local text
-    local got = pcall(function() text = PersistentDB:GetString(identity) end)
+    local got, text = Store.ReadString(identity)
     return got and type(text) == "string" and text ~= ""
 end
 
@@ -1638,24 +1634,41 @@ local function enqueuePresetJob()
     diskQueued = diskQueued + 1
 end
 
+-- The client ends a callback at 1000ms. pcall catches that error string.
+---@param err any
+---@return boolean
+local function isCallbackTimeout(err)
+    local text = tostring(err)
+    return text:find("Maximum function execution time", 1, true) ~= nil
+        or text:find("1000 ms", 1, true) ~= nil
+end
+
 -- JSON only. Graphs and Layout stay as they sit. Deserialize waits for the
 -- load queue after the copy batch.
 ---@param identity string
 ---@return Watchdog.Bucket|nil doc
 ---@return "unreadable"|"timeout"|nil problem
 local function decodeLegacyDocument(identity)
-    local text
-    local got = pcall(function() text = PersistentDB:GetString(identity) end)
+    -- A GetString throw is a callback failure of the read, same as a timeout.
+    local got, text = Store.ReadString(identity)
     if not got then return nil, "timeout" end
     if type(text) ~= "string" or text == "" then return nil, "unreadable" end
     local c = codec()
     if c == nil then return nil, "unreadable" end
     local decodedOk, decoded = pcall(function() return c.decode(text) end)
     if not decodedOk then
-        if log ~= nil then
-            log("Watchdog: saved bucket '" .. identity .. "' decode failed - " .. tostring(decoded))
+        -- A 1000ms kill during decode is a failed copy of this job.
+        -- Invalid JSON is an unreadable document: log, create no new key.
+        if isCallbackTimeout(decoded) then
+            if log ~= nil then
+                log("Watchdog: saved bucket '" .. identity .. "' decode failed - " .. tostring(decoded))
+            end
+            return nil, "timeout"
         end
-        return nil, "timeout"
+        if log ~= nil then
+            log("Watchdog: saved bucket '" .. identity .. "' unreadable, left on disk - " .. tostring(decoded))
+        end
+        return nil, "unreadable"
     end
     if type(decoded) ~= "table" then
         if log ~= nil then
@@ -1858,12 +1871,13 @@ local writeErrorWaiters = nil
 local writeQueued = 0
 local writeFinished = 0
 
+--- Turn on the two-commits-per-tick budget. Client startup does this.
 function Store.EnableWriteBudget()
     writeBudget = true
 end
 
--- Tests share this module. Drop the budget and any leftover batch so the
--- next case still finishes a save inside the call.
+--- Tests share this module. Drop the budget and any leftover batch so the
+--- next case still finishes a save inside the call.
 function Store.ResetWriteQueue()
     writeBudget = false
     writeAlerts = {}
@@ -1886,6 +1900,7 @@ end
 
 -- True while a batch still owns the disk, including the tick that only
 -- delivers the finished callback. Autosave must not commit on that tick.
+---@return boolean
 function Store.WriteBusy()
     return writeError ~= nil or writePending() or writeWaiters[1] ~= nil
         or Store.DiskMigrationBusy()
@@ -2041,8 +2056,8 @@ local function runOneWriteStep()
     return false
 end
 
--- A few commits, then return. The callback that finishes a batch does no
--- sqlite of its own; the dialog and the manager rebuild land on the next tick.
+--- A few commits, then return. The callback that finishes a batch does no
+--- sqlite of its own; the dialog and the manager rebuild land on the next tick.
 function Store.PumpWrites()
     if Store.DiskMigrationBusy() then
         pumpDiskMigration()
@@ -2074,8 +2089,8 @@ function Store.PumpWrites()
     end
 end
 
--- Process exit. The one-second hook can still fire if a lot is queued; the
--- caller pcalls this. Waiters are dropped so shutdown does not rebuild UI.
+--- Process exit. The one-second hook can still fire if a lot is queued; the
+--- caller pcalls this. Waiters are dropped so shutdown does not rebuild UI.
 function Store.FlushWrites()
     local guard = 0
     while Store.DiskMigrationBusy() and guard < 100000 do

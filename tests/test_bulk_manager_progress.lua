@@ -120,14 +120,14 @@ function TestBulkManagerProgress:testQueuedBulkDeleteBlocksTheManagerAndCountsWr
     Watchdog.manager:BulkDelete({ 1, 2, 3 })
 
     luaunit.assertTrue(Watchdog.manager:ActionsBlocked())
-    local message, done, total = Watchdog.manager:DiskMigrationNotice()
-    luaunit.assertStrContains(message, "moved")
+    local message, done, total = Watchdog.manager:ProgressNotice()
+    luaunit.assertEquals(message, "Alerts are being saved.")
     luaunit.assertEquals({ done, total }, { 0, 4 })
 
     ticks = ticks + 1
     self:tick(ticks)
     luaunit.assertTrue(Watchdog.manager:ActionsBlocked())
-    message, done, total = Watchdog.manager:DiskMigrationNotice()
+    message, done, total = Watchdog.manager:ProgressNotice()
     luaunit.assertEquals({ done, total }, { 2, 4 })
 
     local pumps = 0
@@ -138,7 +138,7 @@ function TestBulkManagerProgress:testQueuedBulkDeleteBlocksTheManagerAndCountsWr
     end
 
     luaunit.assertFalse(Watchdog.manager:ActionsBlocked())
-    luaunit.assertNil(Watchdog.manager:DiskMigrationNotice())
+    luaunit.assertNil(Watchdog.manager:ProgressNotice())
     luaunit.assertNil(PersistentDB:GetString("scope_global_alert_1"))
     luaunit.assertNil(PersistentDB:GetString("scope_global_alert_2"))
     luaunit.assertNil(PersistentDB:GetString("scope_global_alert_3"))

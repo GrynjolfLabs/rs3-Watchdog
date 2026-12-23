@@ -47,6 +47,8 @@ function TestManager:tearDown()
     if self._savedHost ~= nil then
         ui = self._savedHost.ui
         prettyui = self._savedHost.prettyui
+        if self._savedHost.id ~= nil then id = self._savedHost.id end
+        if self._savedHost.config ~= nil then config = self._savedHost.config end
         self._savedHost = nil
     end
 end
@@ -929,91 +931,9 @@ function TestManager:testManagerCanOpenWhileDiskMigrationIsRunning()
     luaunit.assertTrue(mgr:ActionsBlocked())
 end
 
-function TestManager:testDiskMigrationBlocksManagerActions()
-    local toggled, renamed, deleted, created, imported = {}, {}, {}, {}, {}
-    local mgr, opened = migratingManager(self, {
-        onToggleEnabled = function(scopeKey, id) toggled[#toggled + 1] = { scopeKey, id } end,
-        onRename = function(scopeKey, id, name) renamed[#renamed + 1] = { scopeKey, id, name } end,
-        onDelete = function(scopeKey, id) deleted[#deleted + 1] = { scopeKey, id } end,
-        onCreateAlert = function(scopeKey) created[#created + 1] = scopeKey; return 8 end,
-        onImportJson = function() imported[#imported + 1] = true; return true, {} end,
-        onExportEntries = function() return true, "{}", 1 end,
-        onReorderSibling = function() end,
-        onLift = function() end,
-        onBulkDelete = function() end,
-    })
-
-    mgr:SetActiveScope("player_alice")
-    luaunit.assertEquals(mgr:ActiveScopeKey(), "global")
-    mgr:_activateRow("global", mgr:VisibleRows()[1])
-    luaunit.assertEquals(opened, {})
-    mgr:ToggleEnabled(7)
-    luaunit.assertEquals(toggled, {})
-    luaunit.assertFalse(mgr:Rename(7, "Horn2"))
-    luaunit.assertEquals(renamed, {})
-    mgr:Delete(7)
-    luaunit.assertEquals(deleted, {})
-    luaunit.assertNil(mgr:CreateAlert())
-    luaunit.assertEquals(created, {})
-    mgr:OpenImport()
-    luaunit.assertEquals(imported, {})
-    mgr:ExportScope()
-    mgr:ReorderSibling(7, 1)
-    mgr:Lift(7)
-    mgr:ToggleSelection(7, false)
-    mgr:BulkDelete({ 7 })
-end
-
-function TestManager:testDiskMigrationShowsTheMoveMessageAndJobProgress()
-    local mgr, _, state = migratingManager(self)
-    local message, done, total = mgr:DiskMigrationNotice()
-    luaunit.assertStrContains(message, "moved")
-    luaunit.assertEquals({ done, total }, { 0, 1 })
-
-    state.done = 1
-    message, done, total = mgr:DiskMigrationNotice()
-    luaunit.assertEquals({ done, total }, { 1, 1 })
-end
-
-function TestManager:testManagerUnblocksAfterDiskMigrationFinishes()
-    local calls = {}
-    local mgr, _, state = migratingManager(self, {
-        onToggleEnabled = function(scopeKey, id) calls[#calls + 1] = { scopeKey, id } end,
-    })
-    luaunit.assertTrue(mgr:ActionsBlocked())
-    state.busy = false
-    luaunit.assertFalse(mgr:ActionsBlocked())
-    luaunit.assertNil(mgr:DiskMigrationNotice())
-    mgr:ToggleEnabled(7)
-    luaunit.assertEquals(calls, { { "global", 7 } })
-end
-
---- Queued bulk delete / move: same block and strip, counting write-queue steps. ---
-
-local function queuedWriteManager(self, extras)
-    local state = { busy = true, done = 0, total = 4 }
-    extras = extras or {}
-    extras.writeQueue = function()
-        return state.busy, state.done, state.total
-    end
-    local doc = bucket({ alert(7, "Horn", true) })
-    local mgr, opened = self:makeManager({
-        { key = "global", label = "Global", doc = doc },
-        { key = "player_alice", label = "Alice", doc = bucket({}) },
-    }, extras)
-    return mgr, opened, state
-end
-
-function TestManager:testManagerCanOpenWhileAQueuedBulkWriteIsDraining()
-    local mgr = queuedWriteManager(self)
-    mgr:SetVisible(true)
-    luaunit.assertTrue(mgr:IsVisible())
-    luaunit.assertTrue(mgr:ActionsBlocked())
-end
-
-function TestManager:testQueuedBulkWriteBlocksManagerActions()
+local function assertBlockedManagerActions(self, factory)
     local toggled, renamed, deleted, created, imported, bulkDeleted, bulkMoved = {}, {}, {}, {}, {}, {}, {}
-    local mgr, opened = queuedWriteManager(self, {
+    local mgr, opened = factory(self, {
         onToggleEnabled = function(scopeKey, id) toggled[#toggled + 1] = { scopeKey, id } end,
         onRename = function(scopeKey, id, name) renamed[#renamed + 1] = { scopeKey, id, name } end,
         onDelete = function(scopeKey, id) deleted[#deleted + 1] = { scopeKey, id } end,
@@ -1050,14 +970,70 @@ function TestManager:testQueuedBulkWriteBlocksManagerActions()
     luaunit.assertEquals(bulkMoved, {})
 end
 
-function TestManager:testQueuedBulkWriteShowsTheMoveMessageAndStepProgress()
-    local mgr, _, state = queuedWriteManager(self)
-    local message, done, total = mgr:DiskMigrationNotice()
+function TestManager:testDiskMigrationBlocksManagerActions()
+    assertBlockedManagerActions(self, migratingManager)
+end
+
+function TestManager:testDiskMigrationShowsTheMoveMessageAndJobProgress()
+    local mgr, _, state = migratingManager(self)
+    local message, done, total = mgr:ProgressNotice()
     luaunit.assertStrContains(message, "moved")
+    luaunit.assertEquals({ done, total }, { 0, 1 })
+
+    state.done = 1
+    message, done, total = mgr:ProgressNotice()
+    luaunit.assertEquals({ done, total }, { 1, 1 })
+end
+
+function TestManager:testManagerUnblocksAfterDiskMigrationFinishes()
+    local calls = {}
+    local mgr, _, state = migratingManager(self, {
+        onToggleEnabled = function(scopeKey, id) calls[#calls + 1] = { scopeKey, id } end,
+    })
+    luaunit.assertTrue(mgr:ActionsBlocked())
+    state.busy = false
+    luaunit.assertFalse(mgr:ActionsBlocked())
+    luaunit.assertNil(mgr:ProgressNotice())
+    mgr:ToggleEnabled(7)
+    luaunit.assertEquals(calls, { { "global", 7 } })
+end
+
+--- Queued bulk delete / move: same block and strip, counting write-queue steps. ---
+
+local function queuedWriteManager(self, extras)
+    local state = { busy = true, done = 0, total = 4 }
+    extras = extras or {}
+    extras.writeQueue = function()
+        return state.busy, state.done, state.total
+    end
+    local doc = bucket({ alert(7, "Horn", true) })
+    local mgr, opened = self:makeManager({
+        { key = "global", label = "Global", doc = doc },
+        { key = "player_alice", label = "Alice", doc = bucket({}) },
+    }, extras)
+    return mgr, opened, state
+end
+
+function TestManager:testManagerCanOpenWhileAQueuedBulkWriteIsDraining()
+    local mgr = queuedWriteManager(self)
+    mgr:SetVisible(true)
+    luaunit.assertTrue(mgr:IsVisible())
+    luaunit.assertTrue(mgr:ActionsBlocked())
+end
+
+function TestManager:testQueuedBulkWriteBlocksManagerActions()
+    assertBlockedManagerActions(self, queuedWriteManager)
+end
+
+function TestManager:testQueuedBulkWriteShowsASaveMessageAndStepProgress()
+    local mgr, _, state = queuedWriteManager(self)
+    local message, done, total = mgr:ProgressNotice()
+    luaunit.assertEquals(message, "Alerts are being saved.")
     luaunit.assertEquals({ done, total }, { 0, 4 })
 
     state.done = 2
-    message, done, total = mgr:DiskMigrationNotice()
+    message, done, total = mgr:ProgressNotice()
+    luaunit.assertEquals(message, "Alerts are being saved.")
     luaunit.assertEquals({ done, total }, { 2, 4 })
 end
 
@@ -1069,7 +1045,7 @@ function TestManager:testManagerUnblocksWhenTheWriteQueueIsIdle()
     luaunit.assertTrue(mgr:ActionsBlocked())
     state.busy = false
     luaunit.assertFalse(mgr:ActionsBlocked())
-    luaunit.assertNil(mgr:DiskMigrationNotice())
+    luaunit.assertNil(mgr:ProgressNotice())
     mgr:ToggleEnabled(7)
     luaunit.assertEquals(calls, { { "global", 7 } })
 end
@@ -1080,7 +1056,7 @@ function TestManager:testDiskMigrationJobCountsWinOverWriteQueueSteps()
             return true, 0, 1
         end,
     })
-    local message, done, total = mgr:DiskMigrationNotice()
+    local message, done, total = mgr:ProgressNotice()
     luaunit.assertStrContains(message, "moved")
     luaunit.assertEquals({ done, total }, { 0, 1 })
 end
@@ -1119,5 +1095,287 @@ function TestManager:testPendingImportKeepsPasteProgressAndDoesNotOpenASecondMod
     luaunit.assertEquals(dialogButton(win, "Saving...").label, "Saving...")
     luaunit.assertEquals(win.texts[#win.texts].content, "Saving imported alerts (0 of 4).")
     luaunit.assertEquals(#win.sliders, 1)
-    luaunit.assertNil(mgr:DiskMigrationNotice())
+    luaunit.assertNil(mgr:ProgressNotice())
+end
+
+local function installManagerMountHost(test)
+    test._savedHost = { ui = ui, prettyui = prettyui, id = id, config = config }
+    local windows = {}
+    local buttons = {}
+    local tabsState = { disabled = {} }
+
+    local function component(parent)
+        local c = { children = {}, parent = parent, x = 0, y = 0, width = 0, height = 0 }
+        if parent then parent.children[#parent.children + 1] = c end
+        function c:SetSize(w, h) self.width, self.height = w, h end
+        function c:SetPos(x, y) self.x, self.y = x, y end
+        function c:MoveToFront() end
+        function c:Destroy()
+            self.destroyed = true
+            for _, child in ipairs(self.children) do child:Destroy() end
+        end
+        function c:Subscribe(event, fn) self[event] = fn end
+        function c:SetScrollSize() end
+        return c
+    end
+
+    ui = {
+        Layer = { new = component },
+        Panel = { new = component },
+        Text = { new = component },
+        Sprite = { new = component },
+        Rectangle = { new = component },
+        AlignMode = { TOPLEFT = 1, CENTRE = 2 },
+        Hook = { ONBUTTONPRESSED = 1, ONSCROLLWHEEL = "wheel" },
+    }
+    id = {
+        Sprite = {
+            RS3_ICON_RUNEMETRICS_NEW_2 = 102,
+            RS3_ICON_EXTERNAL_LINK_24PX_2 = 100,
+            HUD_COMBAT_BTN_BIN = 101,
+        },
+        Font = { MUSEO_SANS_15PT_REGULAR = 1 },
+    }
+    config = {
+        Cursor = { CURSOR_OPEN = 1 },
+        Font = { CINZEL_13PT_BOLD = { GetStringWidth = function(_, text) return #text * 8 end } },
+    }
+
+    local function button(parent, text, action, opts)
+        opts = opts or {}
+        local root = component(parent)
+        local b = {
+            root = root,
+            content = component(root),
+            text = text,
+            action = action,
+            options = opts,
+            disabled = opts.disabled == true,
+        }
+        function b:SetDisabled(v) self.disabled = v == true end
+        function b:SetActive(v) self.active = v end
+        function b:Destroy() self.root:Destroy() end
+        buttons[#buttons + 1] = b
+        return b
+    end
+
+    prettyui = {
+        SimpleButton = {
+            new = button,
+            getSize = function(text) return #tostring(text) * 8 + 16, 24 end,
+        },
+        SpriteButton = { new = button },
+        FancyButton = { getSize = function() return 80, 27 end },
+        CheckboxButton = {
+            new = function(parent, choices, opts)
+                local root = component(parent)
+                local row = component(root)
+                local box = component(row)
+                local label = component(row)
+                local check = {
+                    root = root,
+                    items = { { row = row, box = box, label = label } },
+                    disabled = false,
+                    onChange = opts.onChange,
+                }
+                function check:SetDisabled(v) self.disabled = v == true end
+                function check:Destroy() root:Destroy() end
+                row:Subscribe(ui.Hook.ONBUTTONPRESSED, function()
+                    if check.disabled then return end
+                    if opts.onChange then opts.onChange() end
+                end)
+                buttons[#buttons + 1] = check
+                return check
+            end,
+        },
+        SimpleView = {
+            new = function(parent, opts)
+                local root = component(parent)
+                local contentLayer = component(root)
+                local view = {
+                    root = root,
+                    content = contentLayer,
+                    contentWidth = opts.width or 0,
+                    contentHeight = 0,
+                    height = opts.height or 0,
+                    _onScrollWheel = function() return false end,
+                }
+                function view:SetSize(w, h)
+                    self.height = h
+                    self.root:SetSize(w, h)
+                end
+                function view:SetContentHeight(h) self.contentHeight = h end
+                return view
+            end,
+        },
+        Window = {
+            new = function(_parent, options)
+                local win = {
+                    title = options.title,
+                    onClose = options.onClose,
+                    buttons = {},
+                    texts = {},
+                    fields = {},
+                    destroyed = false,
+                }
+                function win:AddText(text)
+                    local shown = text
+                    if type(text) == "table" then shown = text.text end
+                    local widget = { content = shown }
+                    self.texts[#self.texts + 1] = widget
+                    return widget
+                end
+                function win:AddFancyButton(label, action, opts)
+                    local btn = { label = label, action = action, opts = opts or {} }
+                    function btn:SetDisabled(disabled) self.opts.disabled = disabled == true end
+                    self.buttons[#self.buttons + 1] = btn
+                    return btn
+                end
+                function win:Show() end
+                function win:MoveToFront() end
+                function win:Destroy() self.destroyed = true end
+                windows[#windows + 1] = win
+                return win
+            end,
+        },
+    }
+
+    local host = {}
+    local content = component()
+    content:SetSize(696, 500)
+    function host:AddSimpleButton(text, action, opts)
+        return button(content, text, action, opts)
+    end
+    function host:AddFancyButton(text, action, opts)
+        local b = button(content, text, action, opts)
+        b.left = component(b.root)
+        b.middle = component(b.root)
+        b.right = component(b.root)
+        b.label = component(b.root)
+        return b
+    end
+    function host:AddTabs(entries, opts)
+        local tabs = {
+            root = component(content),
+            entries = entries,
+            opts = opts,
+            disabled = {},
+        }
+        function tabs:SetActive() end
+        function tabs:Destroy() self.root:Destroy() end
+        function tabs:SetDisabled(index, disabled)
+            self.disabled[index] = disabled == true
+            tabsState.disabled[index] = self.disabled[index]
+        end
+        tabsState.tabs = tabs
+        return tabs
+    end
+    function host:AddText(opts)
+        local label = component(content)
+        label.content = type(opts) == "table" and opts.text or opts
+        return label
+    end
+    function host:AddSlider(opts)
+        local slider = { opts = opts or {}, disabled = opts and opts.disabled == true }
+        function slider:SetPos() end
+        function slider:SetValue() end
+        function slider:SetDisabled(v) self.disabled = v == true end
+        function slider:Destroy() end
+        return slider
+    end
+
+    return {
+        host = host,
+        content = content,
+        windows = windows,
+        buttons = buttons,
+        tabsState = tabsState,
+        liveButtons = function(text)
+            local out = {}
+            for _, b in ipairs(buttons) do
+                if b.text == text and b.root ~= nil and not b.root.destroyed then
+                    out[#out + 1] = b
+                end
+            end
+            return out
+        end,
+    }
+end
+
+function TestManager:testTrashDoesNotOpenDeleteConfirmWhileActionsAreBlocked()
+    local mount = installManagerMountHost(self)
+    local parent = {}
+    local deleted = {}
+    local mgr = migratingManager(self, {
+        windowParent = function() return parent end,
+        onDelete = function(scopeKey, id) deleted[#deleted + 1] = { scopeKey, id } end,
+    })
+    self._dialogMgr = mgr
+    mgr:Mount(mount.content, mount.host)
+    mgr:SetVisible(true)
+
+    local trash = mount.liveButtons("TRASH")[1]
+    luaunit.assertNotNil(trash)
+    trash.action()
+
+    luaunit.assertEquals(Dialog.depth(parent), 0)
+    luaunit.assertEquals(#mount.windows, 0)
+    luaunit.assertEquals(deleted, {})
+end
+
+function TestManager:testBulkDeleteDoesNotOpenConfirmWhileActionsAreBlocked()
+    local mount = installManagerMountHost(self)
+    local parent = {}
+    local bulkDeleted = {}
+    local mgr = migratingManager(self, {
+        windowParent = function() return parent end,
+        onBulkDelete = function() bulkDeleted[#bulkDeleted + 1] = true end,
+    })
+    self._dialogMgr = mgr
+    mgr:Mount(mount.content, mount.host)
+    mgr:SetVisible(true)
+    -- ToggleSelection is blocked, so seed the selection the bulk bar reads.
+    mgr.selected[7] = true
+    mgr:_rebuild()
+
+    local delete = mount.liveButtons("Delete")[1]
+    luaunit.assertNotNil(delete)
+    delete.action()
+
+    luaunit.assertEquals(Dialog.depth(parent), 0)
+    luaunit.assertEquals(#mount.windows, 0)
+    luaunit.assertEquals(bulkDeleted, {})
+end
+
+function TestManager:testBlockedManagerDisablesTabsRowsAndBulkButtons()
+    local mount = installManagerMountHost(self)
+    local mgr = migratingManager(self)
+    mgr:Mount(mount.content, mount.host)
+    mgr:SetVisible(true)
+
+    luaunit.assertTrue(mount.tabsState.tabs.disabled[1])
+    luaunit.assertTrue(mount.tabsState.tabs.disabled[2])
+    luaunit.assertTrue(mount.liveButtons("+ New alert")[1].disabled)
+    luaunit.assertTrue(mount.liveButtons("PENCIL")[1].disabled)
+    luaunit.assertTrue(mount.liveButtons("EXPORT")[1].disabled)
+    luaunit.assertTrue(mount.liveButtons("TRASH")[1].disabled)
+
+    local checks = {}
+    for _, b in ipairs(mount.buttons) do
+        if b.items ~= nil and b.root ~= nil and not b.root.destroyed then
+            checks[#checks + 1] = b
+        end
+    end
+    luaunit.assertTrue(#checks >= 2)
+    for _, check in ipairs(checks) do
+        luaunit.assertTrue(check.disabled)
+    end
+
+    mgr.diskMigration = function() return false, 0, 0 end
+    mgr.writeQueue = function() return true, 0, 4 end
+    mgr.selected[7] = true
+    mgr:_rebuild()
+    local bulkDelete = mount.liveButtons("Delete")[1]
+    luaunit.assertNotNil(bulkDelete)
+    luaunit.assertTrue(bulkDelete.disabled)
 end
