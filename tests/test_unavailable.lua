@@ -3,21 +3,17 @@ local Unavailable = require("src/nodes/unavailable")
 
 TestUnavailable = {}
 
--- Overhead Text, Sound Fired, Overhead, Request Focus, and Text to Speech stay
--- permanently Unavailable. Game Message and Player Chat are gated types, not these rows.
-function TestUnavailable:testPermanentListIsTheFiveMissingApis()
+-- Text to Speech stays permanently Unavailable. Overhead Text, Sound Fired,
+-- Overhead, and Request Focus are omitted so the palette does not offer them.
+-- Game Message and Player Chat are gated types, not this row.
+function TestUnavailable:testPermanentListIsTextToSpeech()
     local names = {}
     for _, entry in ipairs(Unavailable) do
         names[#names + 1] = entry.category .. ":" .. entry.displayName
     end
     table.sort(names)
-    luaunit.assertEquals(names, {
-        "action:Overhead",
-        "action:Request Focus",
-        "action:Text to Speech",
-        "trigger:Overhead Text",
-        "trigger:Sound Fired",
-    })
+    luaunit.assertEquals(names, { "action:Text to Speech" })
+    luaunit.assertEquals(Unavailable[1].description, "needs API support")
 end
 
 function TestUnavailable:testEveryEntryHasDisplayNameCategoryAndDescription()

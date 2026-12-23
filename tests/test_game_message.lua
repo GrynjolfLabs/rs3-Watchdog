@@ -57,23 +57,24 @@ end
 -- --- Chat Type Group filtering ----------------------------------------------------------
 
 function TestGameMessage:testGroupFiltersToItsOwnIds()
-    self:addWired({ type = "examine" })
-    self:push("A bar of iron.", 28) -- an examine id
+    self:addWired({ type = "npc" })
+    self:push("You have a new task.", 116) -- NPC Dialogue
     luaunit.assertEquals(#self.log, 1)
 end
 
 function TestGameMessage:testGroupRejectsIdsOutsideIt()
-    self:addWired({ type = "examine" })
-    self:push("Welcome to RuneScape.", 0) -- Game, not Examine
+    self:addWired({ type = "npc" })
+    self:push("Welcome to RuneScape.", 0) -- Game, not NPC Dialogue
     luaunit.assertEquals(#self.log, 0)
 end
 
-function TestGameMessage:testAnyMatchesUnionOfOwnGroups()
+function TestGameMessage:testAnyFiresOnNonPlayerLines()
     self:addWired({ type = "any" })
-    self:push("Welcome to RuneScape.", 0)   -- Game
-    self:push("A bar of iron.", 29)         -- Examine
-    self:push("You have a new task.", 116)  -- NPC Dialogue
-    luaunit.assertEquals(#self.log, 3)
+    self:push("Welcome to RuneScape.", 0)    -- Game
+    self:push("A bar of iron.", 29)          -- Examine, no Game Message group
+    self:push("News from the world.", 115)   -- Broadcast
+    self:push("You have a new task.", 116)   -- NPC Dialogue
+    luaunit.assertEquals(#self.log, 4)
 end
 
 function TestGameMessage:testAnyDoesNotLeakOtherTriggersTypes()
@@ -84,9 +85,21 @@ function TestGameMessage:testAnyDoesNotLeakOtherTriggersTypes()
 end
 
 function TestGameMessage:testDefaultTypeIsAny()
-    -- No `type` control set at all defaults to Any (the group filter treats nil as the union).
+    -- No `type` control set at all counts as Any.
     self:addWired({})
     self:push("Welcome to RuneScape.", 0)
+    luaunit.assertEquals(#self.log, 1)
+end
+
+function TestGameMessage:testMissingTypeFiresOnANonPlayerLine()
+    self:addWired({})
+    self:push("A bar of iron.", 29) -- Examine, no Game Message group
+    luaunit.assertEquals(#self.log, 1)
+end
+
+function TestGameMessage:testUnrecognizedTypeFiresOnANonPlayerLine()
+    self:addWired({ type = "bogus" })
+    self:push("A bar of iron.", 29)
     luaunit.assertEquals(#self.log, 1)
 end
 
@@ -138,6 +151,11 @@ function TestGameMessage:testMessageOutputIsStripped()
 end
 
 -- --- Dispatcher wiring -------------------------------------------------------------------
+
+function TestGameMessage:testPaletteDescription()
+    local nt = self.registry:GetNodeType("trigger.game_message")
+    luaunit.assertEquals(nt.description, "Fires on any non-player chat message.")
+end
 
 function TestGameMessage:testNNodesCostExactlyOneSubscription()
     self.graph:AddNode("trigger.game_message", { contains = sub("a") })

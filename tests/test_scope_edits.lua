@@ -117,6 +117,7 @@ function TestScopeEdits:setUp()
 end
 
 function TestScopeEdits:tearDown()
+    Store.ResetWriteQueue()
     PersistentDB = self.savedPersistentDB
     LibNodeGraph = self.savedLibNodeGraph
 end
@@ -1173,6 +1174,210 @@ function TestScopeEdits:testRenameLeavesTheGraphBytes()
     luaunit.assertEquals(loaded.entries[1].name, "Renamed")
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].type, "fixture.trigger")
     luaunit.assertNil(loaded.entries[1].graph.nodes[1].controls.text)
+end
+
+function TestScopeEdits:testASplitImportOfSeveralAlertsSavesBeforeItReturns()
+    local a = self:seedAlert("A", true)
+    local b = self:seedAlert("B", true)
+    local c = self:seedAlert("C", true)
+    self:splitGlobal()
+    local _, exported, text = self.edits:ExportEntries("global", { a, b, c })
+    luaunit.assertEquals(exported, true)
+    local armed = #self.runtime.alerts
+
+    local _, imported, report = self.edits:ImportJson("global", text)
+
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(report.pending, nil)
+    luaunit.assertEquals(#self.runtime.alerts, armed + 3)
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 6)
+end
+
+-- The client kills a callback after 1000ms of wall clock. A big import used to
+-- commit every key inside the click. The batch now commits two keys per Pump.
+function TestScopeEdits:testBudgetSpreadsALargeImportAcrossPumps()
+    local a = self:seedAlert("A", true)
+    local b = self:seedAlert("B", true)
+    local c = self:seedAlert("C", true)
+    self:splitGlobal()
+    local _, exported, text = self.edits:ExportEntries("global", { a, b, c })
+    luaunit.assertEquals(exported, true)
+    self.edits:EnableBudget()
+    local settled = nil
+    self.edits.onDiskSettled = function(ok)
+        settled = ok
+    end
+    local writes = 0
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        writes = writes + 1
+        return inner(self, key, value)
+    end
+    local armed = #self.runtime.alerts
+
+    local _, imported, report = self.edits:ImportJson("global", text)
+
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(report.pending, true)
+    luaunit.assertEquals(#self.runtime.alerts, armed)
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
+    luaunit.assertEquals(writes, 0)
+
+    self.edits:NoteSaved("global")
+    local openAlert = self.runtime.alerts[1]
+    self.edits:Autosave("global", openAlert.id, openAlert.graph, {})
+    luaunit.assertEquals(writes, 0)
+    local done, total = self.edits:DiskProgress()
+    luaunit.assertEquals(done, 0)
+    luaunit.assertTrue(total > 2)
+
+    local pumps = 0
+    while settled == nil and pumps < 8 do
+        local at = writes
+        self.edits:Pump()
+        if writes > at then
+            luaunit.assertTrue((writes - at) <= ScopeEdits.WRITES_PER_TICK)
+        end
+        local pumpedDone, pumpedTotal = self.edits:DiskProgress()
+        if settled == nil then
+            luaunit.assertEquals(pumpedTotal, total)
+            luaunit.assertTrue(pumpedDone >= done)
+            done = pumpedDone
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertEquals(settled, true)
+    local afterDone, afterTotal = self.edits:DiskProgress()
+    luaunit.assertEquals(afterDone, 0)
+    luaunit.assertEquals(afterTotal, 0)
+    luaunit.assertEquals(#self.runtime.alerts, armed + 3)
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 6)
+    luaunit.assertTrue(pumps >= 2)
+end
+
+function TestScopeEdits:testBudgetStopsTheImportWhenSetStringReturnsFalse()
+    local a = self:seedAlert("A", true)
+    local b = self:seedAlert("B", true)
+    local c = self:seedAlert("C", true)
+    self:splitGlobal()
+    local _, exported, text = self.edits:ExportEntries("global", { a, b, c })
+    luaunit.assertEquals(exported, true)
+    self.edits:EnableBudget()
+    local reasons = {}
+    self.edits.onSaveFailed = function(reason) reasons[#reasons + 1] = reason end
+    local settled = nil
+    self.edits.onDiskSettled = function(ok) settled = ok end
+    local writes = 0
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        writes = writes + 1
+        if writes >= 2 then return false end
+        return inner(self, key, value)
+    end
+    local armed = #self.runtime.alerts
+
+    local _, imported, report = self.edits:ImportJson("global", text)
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(report.pending, true)
+
+    self.edits:Pump()
+    luaunit.assertEquals(#reasons, 0)
+    luaunit.assertNil(settled)
+
+    self.edits:Pump()
+    luaunit.assertEquals(reasons, { "failed" })
+    luaunit.assertEquals(settled, false)
+    luaunit.assertEquals(#self.runtime.alerts, armed)
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
+
+    self.edits:Pump()
+    luaunit.assertEquals(reasons, { "failed" })
+end
+
+function TestScopeEdits:testBudgetSpreadsBulkDeleteAcrossPumps()
+    local a = self:seedAlert("A", true)
+    local b = self:seedAlert("B", true)
+    local c = self:seedAlert("C", true)
+    self:splitGlobal()
+    self.edits:EnableBudget()
+    local ops = 0
+    local innerSet = PersistentDB.SetString
+    local innerDelete = PersistentDB.Delete
+    function PersistentDB:SetString(key, value)
+        ops = ops + 1
+        return innerSet(self, key, value)
+    end
+    function PersistentDB:Delete(key)
+        ops = ops + 1
+        return innerDelete(self, key)
+    end
+
+    self.edits:BulkDelete("global", { a, b, c })
+
+    luaunit.assertEquals(#self.doc.entries, 0)
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
+    luaunit.assertEquals(ops, 0)
+
+    local pumps = 0
+    while pumps < 8 do
+        local pending = PersistentDB:GetString("scope_global_alert_" .. a) ~= nil
+            or PersistentDB:GetString("scope_global_alert_" .. b) ~= nil
+            or PersistentDB:GetString("scope_global_alert_" .. c) ~= nil
+            or #Store.LoadScope("global").entries > 0
+        if not pending then break end
+        local at = ops
+        self.edits:Pump()
+        if ops > at then
+            luaunit.assertTrue((ops - at) <= ScopeEdits.WRITES_PER_TICK)
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 0)
+    luaunit.assertNil(PersistentDB:GetString("scope_global_alert_" .. a))
+    luaunit.assertNil(PersistentDB:GetString("scope_global_alert_" .. b))
+    luaunit.assertNil(PersistentDB:GetString("scope_global_alert_" .. c))
+end
+
+-- Scope edits no longer keep a private write queue. A large import lands on
+-- the Store queue, and pumping that queue is what puts the new keys on disk.
+function TestScopeEdits:testLargeImportEnqueuesOnTheStoreWriteQueue()
+    local a = self:seedAlert("A", true)
+    local b = self:seedAlert("B", true)
+    local c = self:seedAlert("C", true)
+    self:splitGlobal()
+    local _, exported, text = self.edits:ExportEntries("global", { a, b, c })
+    luaunit.assertEquals(exported, true)
+    self.edits:EnableBudget()
+    local writes = 0
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        writes = writes + 1
+        return inner(self, key, value)
+    end
+
+    local _, imported, report = self.edits:ImportJson("global", text)
+
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(report.pending, true)
+    luaunit.assertEquals(writes, 0)
+    luaunit.assertTrue(Store.WriteBusy())
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
+
+    local pumps = 0
+    while Store.WriteBusy() and pumps < 8 do
+        local at = writes
+        Store.PumpWrites()
+        if writes > at then
+            luaunit.assertTrue((writes - at) <= Store.WRITES_PER_TICK)
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertFalse(Store.WriteBusy())
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 6)
+    luaunit.assertTrue(pumps >= 2)
 end
 
 function TestScopeEdits:testOpeningAnAlertAndClosingItWritesNothing()

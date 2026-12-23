@@ -8,6 +8,10 @@
 -- pass the scope identity. This module maps it to the stored name. While the new key is
 -- absent, load still reads the un-prefixed document. Saves write the new keys and leave
 -- that document where it is, so a later edit cannot copy a deleted alert back.
+-- With the write budget on, startup lists keys and enqueues the copies:
+-- global, then the preset library, then each numeric character key. A logic
+-- tick then decodes one document or writes two keys. The load queue stays
+-- idle until that batch finishes or fails.
 --
 -- `id` is identity: every op keys on `id`, never `name` (display text, not unique). Alerts
 -- carry Serialize `graph` + `layout`; groups carry `children`. Layout is an array of
@@ -652,6 +656,54 @@ end
 
 --- persistentdb I/O -----------------------------------------------------------------------
 
+-- Callers that used to talk to PersistentDB read and write raw strings here.
+-- Encoding stays with the caller. A missing database is not a successful read.
+---@return boolean
+function Store.HasDatabase()
+    return PersistentDB ~= nil
+end
+
+-- Tests replace the database object. A new identity drops a frozen unreadable index.
+---@return any
+function Store.DatabaseIdentity()
+    return PersistentDB
+end
+
+---@param key string
+---@return boolean got
+---@return string|nil text
+---@return any err
+function Store.ReadString(key)
+    if PersistentDB == nil then return false, nil, "no PersistentDB" end
+    local text
+    local got, err = pcall(function() text = PersistentDB:GetString(key) end)
+    if not got then return false, nil, err end
+    return true, text, nil
+end
+
+-- True only when SetString returns true. The second value is the throw or the
+-- SetString return, so a caller can keep its own log line.
+---@param key string
+---@param value string
+---@return boolean
+---@return any stored
+function Store.WriteString(key, value)
+    if PersistentDB == nil then return false, "no PersistentDB" end
+    local ok, stored = pcall(function() return PersistentDB:SetString(key, value) end)
+    if not ok then return false, stored end
+    return stored == true, stored
+end
+
+---@param key string
+---@return boolean
+---@return any deleted
+function Store.DeleteString(key)
+    if PersistentDB == nil then return false, "no PersistentDB" end
+    local ok, deleted = pcall(function() return PersistentDB:Delete(key) end)
+    if not ok then return false, deleted end
+    return deleted == true, deleted
+end
+
 ---@param doc Watchdog.Bucket
 ---@return string|nil  # the JSON text, or nil if no codec is available / encoding failed
 function Store.Encode(doc)
@@ -827,7 +879,9 @@ function writeToken(storageKey, payload)
     end
     local compressed, token = pcall(Compress.compress, json)
     if not compressed or type(token) ~= "string" then
-        if log ~= nil then log("Watchdog: failed to save bucket '" .. storageKey .. "'") end
+        if log ~= nil then
+            log("Watchdog: failed to save bucket '" .. storageKey .. "': " .. tostring(token))
+        end
         return false, "failed"
     end
     if #token > STORED_TOKEN_CAP then
@@ -835,9 +889,14 @@ function writeToken(storageKey, payload)
         return false, "size"
     end
     -- False, nil, and a throw leave the previous bytes. A true return is the save.
+    -- The log keeps the throw text or the false return, so a timeout and a
+    -- stuck INSERT are not the same line.
     local ok, stored = pcall(function() return PersistentDB:SetString(storageKey, token) end)
     if not ok or stored ~= true then
-        if log ~= nil then log("Watchdog: failed to save bucket '" .. storageKey .. "'") end
+        if log ~= nil then
+            local why = ok and ("SetString returned " .. tostring(stored)) or tostring(stored)
+            log("Watchdog: failed to save bucket '" .. storageKey .. "': " .. why)
+        end
         return false, "failed"
     end
     return true
@@ -925,11 +984,22 @@ local function deleteStoredAlert(identity, id)
     local ok, deleted = pcall(function() return PersistentDB:Delete(key) end)
     if not ok or deleted ~= true then
         if log ~= nil then
-            log("Watchdog: failed to delete alert key '" .. key .. "'")
+            local why = ok and ("Delete returned " .. tostring(deleted)) or tostring(deleted)
+            log("Watchdog: failed to delete alert key '" .. key .. "': " .. why)
         end
         return false
     end
     blockedSet()[key] = nil
+    return true
+end
+
+-- The queue in ScopeEdits deletes one key per step. A failed delete leaves
+-- the key and still counts as finished: the tree write already dropped the row.
+---@param identity string
+---@param id integer
+---@return boolean
+function Store.DeleteAlertKey(identity, id)
+    deleteStoredAlert(identity, id)
     return true
 end
 
@@ -1058,6 +1128,10 @@ function Store.TransferAlerts(srcIdentity, srcDoc, destIdentity, destDoc, destEn
     return true
 end
 
+-- Off in tests, so a save still finishes inside the call. main turns it on.
+-- Disk migration reads this too: with the budget on, startup only enqueues.
+local writeBudget = false
+
 -- Only the old numeric character keys are still documents. A display-name
 -- `player_*` key is not a scope.
 ---@param identity string
@@ -1082,20 +1156,102 @@ function Store.ScopeStorage(identity)
     return "absent"
 end
 
+-- Decoding every alert graph in the plugin script can cross the client's
+-- 1000ms callback limit. The tree is one token. Graphs wait for logic ticks.
+Store.LOADS_PER_TICK = 2
+
+local loadQueue = {}
+
+---@param entries Watchdog.Entry[]|nil
+---@param names string[]
+local function collectUnread(entries, names)
+    for _, entry in ipairs(entries or {}) do
+        if type(entry) == "table" and entry.kind == "alert" and type(entry.graph) ~= "table" then
+            names[#names + 1] = entry.name or "Alert"
+        elseif type(entry) == "table" and entry.children ~= nil then
+            collectUnread(entry.children, names)
+        end
+    end
+end
+
+---@param identity string
+---@param entry Watchdog.Entry
+---@return Watchdog.RestoredAlert|nil alert
+---@return string|nil unreadName
+local function restoreQueuedAlert(identity, entry)
+    attachAlertGraphs(identity, { entry })
+    local restored = {}
+    migrateSavedGraphs({ entry }, identity, restored)
+    if type(entry.graph) ~= "table" then
+        return nil, entry.name or "Alert"
+    end
+    return restored[1], nil
+end
+
+---@param job table
+---@param alert Watchdog.RestoredAlert|nil
+---@param unreadName string|nil
+local function finishLoadJob(job, alert, unreadName)
+    local batch = job.batch
+    batch.left = batch.left - 1
+    if unreadName ~= nil then
+        batch.unread[#batch.unread + 1] = unreadName
+    end
+    if alert ~= nil and job.onOne ~= nil then
+        job.onOne(alert)
+    end
+    if batch.left == 0 and batch.onDone ~= nil then
+        batch.onDone(batch.unread)
+    end
+end
+
+---@param job table
+---@return boolean armed
+---@return boolean skipped
+local function runLoadJob(job)
+    if job.alive ~= nil and not job.alive() then
+        finishLoadJob(job, nil, nil)
+        return false, true
+    end
+    local alert, unreadName = restoreQueuedAlert(job.identity, job.entry)
+    finishLoadJob(job, alert, unreadName)
+    return alert ~= nil, false
+end
+
+---@param identity string
+local function cancelLoadIdentity(identity)
+    local kept = {}
+    local dropped = {}
+    for _, job in ipairs(loadQueue) do
+        if job.identity == identity then
+            dropped[#dropped + 1] = job
+        else
+            kept[#kept + 1] = job
+        end
+    end
+    loadQueue = kept
+    for _, job in ipairs(dropped) do
+        finishLoadJob(job, nil, nil)
+    end
+end
+
+--- Tree only. The fourth value is true when alert graphs are still on their
+--- own keys. `LoadScope` restores those immediately. The client load queues
+--- them and pumps two per logic tick.
 ---@param identity string
 ---@return Watchdog.Bucket doc
 ---@return string[]|nil unreadNames
 ---@return "unreadable"|nil problem
----@return Watchdog.RestoredAlert[] restored  # live graphs from this load, in tree order
-function Store.LoadScope(identity)
-    if PersistentDB == nil then return Store.Empty(), nil, nil, {} end
+---@return boolean split
+function Store.ReadScopeTree(identity)
+    if PersistentDB == nil then return Store.Empty(), nil, nil, false end
     local key = scopeStorageKey(identity)
-    if key == nil then return Store.Empty(), nil, nil, {} end
+    if key == nil then return Store.Empty(), nil, nil, false end
     local text
     local got = pcall(function() text = PersistentDB:GetString(key) end)
     if not got then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable", {}
+        return Store.Empty(), nil, "unreadable", false
     end
     if type(text) ~= "string" or text == "" then
         if legacyIdentity(identity) then
@@ -1121,47 +1277,151 @@ function Store.LoadScope(identity)
                 end
                 disarm(doc.entries)
                 if #unread > 0 then
-                    return doc, unread, nil, {}
+                    return doc, unread, nil, false
                 end
             end
-            return doc, nil, nil, {}
+            return doc, nil, nil, false
         end
-        return Store.Empty(), nil, nil, {}
+        return Store.Empty(), nil, nil, false
     end
     local payload = decodeToken(text)
     if payload == nil or type(payload.entries) ~= "table" then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable", {}
+        return Store.Empty(), nil, "unreadable", false
     end
     local relation = DocIntegers.classify(payload.version, SCOPE_DOC_VERSION)
     if relation == "above" or relation == "missing" then
         blockKey(key)
-        return Store.Empty(), nil, "unreadable", {}
+        return Store.Empty(), nil, "unreadable", false
     end
-    -- Stamp before attach clears graphs on the same tables. The write is the
-    -- integer only. Entries are already the ones that were on disk.
+    -- Stamp before a later attach clears graphs on the same tables. The write
+    -- is the integer only. Entries are already the ones that were on disk.
     if relation == "below" then
         payload.version = SCOPE_DOC_VERSION
         writeToken(key, payload)
     end
-    attachAlertGraphs(identity, payload.entries)
     stripEntryNames(payload.entries)
+    -- Not part of this document. The legacy migration is what copies it.
+    payload.infoboxAnchor = nil
+    return payload, nil, nil, true
+end
+
+---@param identity string
+---@return Watchdog.Bucket doc
+---@return string[]|nil unreadNames
+---@return "unreadable"|nil problem
+---@return Watchdog.RestoredAlert[] restored  # live graphs from this load, in tree order
+function Store.LoadScope(identity)
+    local doc, unread, problem, split = Store.ReadScopeTree(identity)
+    if not split then
+        return doc, unread, problem, {}
+    end
+    attachAlertGraphs(identity, doc.entries)
     local restored = {}
-    migrateSavedGraphs(payload.entries, identity, restored)
-    local unread = {}
-    local function collectUnread(entries)
+    migrateSavedGraphs(doc.entries, identity, restored)
+    local names = {}
+    collectUnread(doc.entries, names)
+    return doc, names, nil, restored
+end
+
+--- Queue one restore per alert leaf. A character queue replaces any other
+--- character still waiting. An alert removed from `doc` before its turn is
+--- skipped. `onDone` receives the names that decoded as unreadable.
+---@param identity string
+---@param doc Watchdog.Bucket
+---@param onOne (fun(alert: Watchdog.RestoredAlert))|nil
+---@param onDone (fun(unread: string[]))|nil
+---@param alive (fun(): boolean)|nil
+function Store.QueueAlertLoads(identity, doc, onOne, onDone, alive)
+    if identity ~= "global" then
+        local seen = {}
+        for _, job in ipairs(loadQueue) do
+            if job.identity ~= "global" then
+                seen[job.identity] = true
+            end
+        end
+        for id in pairs(seen) do
+            cancelLoadIdentity(id)
+        end
+    end
+    local jobs = {}
+    local function walk(entries)
         for _, entry in ipairs(entries or {}) do
-            if type(entry) == "table" and entry.kind == "alert" and type(entry.graph) ~= "table" then
-                unread[#unread + 1] = entry.name or "Alert"
+            if type(entry) == "table" and entry.kind == "alert" then
+                jobs[#jobs + 1] = entry
             elseif type(entry) == "table" and entry.children ~= nil then
-                collectUnread(entry.children)
+                walk(entry.children)
             end
         end
     end
-    collectUnread(payload.entries)
-    -- Not part of this document. The legacy migration is what copies it.
-    payload.infoboxAnchor = nil
-    return payload, unread, nil, restored
+    walk(doc.entries)
+    if #jobs == 0 then
+        if onDone ~= nil then onDone({}) end
+        return
+    end
+    local batch = { left = #jobs, unread = {}, onDone = onDone }
+    for _, entry in ipairs(jobs) do
+        loadQueue[#loadQueue + 1] = {
+            identity = identity,
+            entry = entry,
+            onOne = onOne,
+            batch = batch,
+            alive = function()
+                if alive ~= nil and not alive() then return false end
+                return Store.FindById(doc, entry.id) ~= nil
+            end,
+        }
+    end
+end
+
+--- Restore up to `limit` queued graphs. A skipped alert (gone, or its scope
+--- discarded) does not use a slot. Returns how many graphs were decoded.
+---@param limit integer|nil
+---@return integer
+function Store.PumpAlertLoads(limit)
+    -- Deserialize and migration writes must not share a tick. The copy
+    -- batch finishes or fails before any queued graph is restored.
+    if Store.DiskMigrationBusy() then return 0 end
+    local cap = limit or Store.LOADS_PER_TICK
+    local decoded = 0
+    while decoded < cap and loadQueue[1] ~= nil do
+        local job = table.remove(loadQueue, 1)
+        local _, skipped = runLoadJob(job)
+        if not skipped then
+            decoded = decoded + 1
+        end
+    end
+    return decoded
+end
+
+--- Decode one queued alert now. A click uses this so that row opens without
+--- waiting for its turn. One graph stays inside the click's second.
+---@param identity string
+---@param id integer
+---@return boolean armed
+function Store.RunQueuedAlert(identity, id)
+    if Store.DiskMigrationBusy() then return false end
+    for i, job in ipairs(loadQueue) do
+        if job.identity == identity and job.entry.id == id then
+            table.remove(loadQueue, i)
+            return runLoadJob(job)
+        end
+    end
+    return false
+end
+
+--- Drop queued restores without decoding them. Tests use this between cases.
+---@param identity string|nil
+function Store.CancelAlertLoads(identity)
+    if identity == nil then
+        local jobs = loadQueue
+        loadQueue = {}
+        for _, job in ipairs(jobs) do
+            finishLoadJob(job, nil, nil)
+        end
+        return
+    end
+    cancelLoadIdentity(identity)
 end
 
 -- The new key is absent, so this scope still lives on the legacy document.
@@ -1171,8 +1431,7 @@ end
 local function newScopeAbsent(identity)
     local key = scopeStorageKey(identity)
     if key == nil or PersistentDB == nil or scopeIsFrozen(key) then return false end
-    local text
-    local got = pcall(function() text = PersistentDB:GetString(key) end)
+    local got, text = Store.ReadString(key)
     if not got then return false end
     return type(text) ~= "string" or text == ""
 end
@@ -1184,8 +1443,7 @@ end
 ---@return { identity: string, reason: "size"|"failed", name: string|nil }|nil
 local function migrateIdentity(identity)
     if not legacyIdentity(identity) or not newScopeAbsent(identity) then return nil end
-    local text
-    local got = pcall(function() text = PersistentDB:GetString(identity) end)
+    local got, text = Store.ReadString(identity)
     if not got or type(text) ~= "string" or text == "" then return nil end
     -- Bytes that do not decode are not an empty tree. Creating the new key
     -- would hide them, and the next startup would not try again.
@@ -1220,8 +1478,7 @@ local function emptyWriteGuard(identity, doc)
     if not newScopeAbsent(identity) or not legacyIdentity(identity) then
         return false, false
     end
-    local text
-    local got = pcall(function() text = PersistentDB:GetString(identity) end)
+    local got, text = Store.ReadString(identity)
     if not got then return true, false end
     if type(text) ~= "string" or text == "" then
         local hasEntries = type(doc.entries) == "table" and #doc.entries > 0
@@ -1291,10 +1548,259 @@ local function listStorageKeys()
     return keys
 end
 
+-- Disk-migration jobs waiting for a logic tick. Startup only lists and
+-- enqueues. A later tick decodes one document or writes two keys.
+local diskJobs = {}
+local diskJobAt = 1
+local diskDecoded = nil
+local diskWrites = {}
+local diskFailures = {}
+local diskQueued = 0
+local diskFinished = 0
+-- Identities whose copy already failed this session. The load that arms
+-- that character shows the dialog. The next startup retries.
+local diskFailedIds = {}
+
+local function resetDiskMigration()
+    diskJobs = {}
+    diskJobAt = 1
+    diskDecoded = nil
+    diskWrites = {}
+    diskFailures = {}
+    diskQueued = 0
+    diskFinished = 0
+    diskFailedIds = {}
+end
+
+-- True while a listed copy is still waiting to decode or write. The load
+-- queue stays idle until this is false.
+---@return boolean
+function Store.DiskMigrationBusy()
+    return diskJobs[diskJobAt] ~= nil or diskDecoded ~= nil or diskWrites[1] ~= nil
+end
+
+---@return integer done
+---@return integer total
+function Store.DiskMigrationProgress()
+    return diskFinished, diskQueued
+end
+
+-- Failures from jobs that already finished. The caller shows a global
+-- failure and logs a character failure.
+---@return { identity: string, reason: "size"|"failed", name: string|nil }[]
+function Store.TakeDiskMigrationFailures()
+    local failures = diskFailures
+    diskFailures = {}
+    return failures
+end
+
+-- A missing new key plus a non-empty legacy value is work. The bytes are
+-- not decoded here.
+---@param identity string
+---@return boolean
+local function diskCopyNeeded(identity)
+    if not legacyIdentity(identity) or not newScopeAbsent(identity) then return false end
+    local got, text = Store.ReadString(identity)
+    return got and type(text) == "string" and text ~= ""
+end
+
+---@param identity string
+---@return boolean
+local function diskJobQueued(identity)
+    if diskDecoded ~= nil and diskDecoded.identity == identity then return true end
+    for i = diskJobAt, #diskJobs do
+        if diskJobs[i].identity == identity then return true end
+    end
+    return false
+end
+
+---@param identity string
+local function enqueueDiskJob(identity)
+    if diskJobQueued(identity) or not diskCopyNeeded(identity) then return end
+    diskJobs[#diskJobs + 1] = { kind = "scope", identity = identity }
+    diskQueued = diskQueued + 1
+end
+
+-- presets.lua requires Store, so this module cannot require it at load.
+-- The helper is fetched on the first preset job.
+local function presetsModule()
+    return require("src/presets")
+end
+
+local function enqueuePresetJob()
+    if diskJobQueued("presets") then return end
+    if not presetsModule().NeedsLegacyCopy() then return end
+    diskJobs[#diskJobs + 1] = { kind = "presets", identity = "presets" }
+    diskQueued = diskQueued + 1
+end
+
+-- The client ends a callback at 1000ms. pcall catches that error string.
+---@param err any
+---@return boolean
+local function isCallbackTimeout(err)
+    local text = tostring(err)
+    return text:find("Maximum function execution time", 1, true) ~= nil
+        or text:find("1000 ms", 1, true) ~= nil
+end
+
+-- JSON only. Graphs and Layout stay as they sit. Deserialize waits for the
+-- load queue after the copy batch.
+---@param identity string
+---@return Watchdog.Bucket|nil doc
+---@return "unreadable"|"timeout"|nil problem
+local function decodeLegacyDocument(identity)
+    -- A GetString throw is a callback failure of the read, same as a timeout.
+    local got, text = Store.ReadString(identity)
+    if not got then return nil, "timeout" end
+    if type(text) ~= "string" or text == "" then return nil, "unreadable" end
+    local c = codec()
+    if c == nil then return nil, "unreadable" end
+    local decodedOk, decoded = pcall(function() return c.decode(text) end)
+    if not decodedOk then
+        -- A 1000ms kill during decode is a failed copy of this job.
+        -- Invalid JSON is an unreadable document: log, create no new key.
+        if isCallbackTimeout(decoded) then
+            if log ~= nil then
+                log("Watchdog: saved bucket '" .. identity .. "' decode failed - " .. tostring(decoded))
+            end
+            return nil, "timeout"
+        end
+        if log ~= nil then
+            log("Watchdog: saved bucket '" .. identity .. "' unreadable, left on disk - " .. tostring(decoded))
+        end
+        return nil, "unreadable"
+    end
+    if type(decoded) ~= "table" then
+        if log ~= nil then
+            log("Watchdog: saved bucket '" .. identity .. "' unreadable, left on disk - " .. tostring(decoded))
+        end
+        return nil, "unreadable"
+    end
+    decoded.version = decoded.version or DOC_VERSION
+    decoded.entries = decoded.entries or {}
+    stripEntryNames(decoded.entries)
+    return decoded, nil
+end
+
+---@param identity string
+---@param reason "size"|"failed"
+---@param name string|nil
+local function noteDiskFailure(identity, reason, name)
+    diskFailures[#diskFailures + 1] = { identity = identity, reason = reason, name = name }
+    diskFailedIds[identity] = true
+    if log ~= nil then
+        log("Watchdog: could not migrate scope '" .. tostring(identity) .. "'")
+    end
+end
+
+local function finishDiskJob()
+    diskDecoded = nil
+    diskWrites = {}
+    diskJobAt = diskJobAt + 1
+    diskFinished = diskFinished + 1
+end
+
+-- Writes for one scope: infobox when this is global, then each alert key,
+-- then the scope key. The scope key is last so a later load never lists an
+-- alert whose graph was not written.
+---@param identity string
+---@param doc Watchdog.Bucket
+local function queueDiskWrites(identity, doc)
+    diskWrites = {}
+    if identity == "global" then
+        diskWrites[#diskWrites + 1] = function()
+            if not moveInfoboxAnchor(doc) then
+                return false, "failed"
+            end
+            return true
+        end
+    end
+    for _, entry in ipairs(Store.Leaves(doc)) do
+        local saved = entry
+        diskWrites[#diskWrites + 1] = function()
+            local ok, reason = Store.SaveAlert(identity, saved)
+            if not ok then return false, reason or "failed", saved.name end
+            return true
+        end
+    end
+    diskWrites[#diskWrites + 1] = function()
+        local ok, reason = Store.SaveScope(identity, doc)
+        if not ok then return false, reason or "failed" end
+        return true
+    end
+end
+
+-- Payload keys first. The index is written only after every payload is
+-- stored, so the library never lists a preset whose graph was not written.
+---@param doc Watchdog.PresetDoc
+local function queuePresetWrites(doc)
+    diskWrites = {}
+    for _, preset in ipairs(doc.presets or {}) do
+        local saved = preset
+        diskWrites[#diskWrites + 1] = function()
+            local ok, reason = presetsModule().WriteCopiedPayload(saved)
+            if not ok then return false, reason or "failed", saved.name end
+            return true
+        end
+    end
+    diskWrites[#diskWrites + 1] = function()
+        local ok, reason = presetsModule().WriteCopiedIndex(doc)
+        if not ok then return false, reason or "failed" end
+        return true
+    end
+end
+
+-- One tick: decode the next document, or write two keys. Never both.
+local function pumpDiskMigration()
+    if diskDecoded == nil and diskWrites[1] == nil then
+        local job = diskJobs[diskJobAt]
+        if job == nil then return end
+        local doc, problem
+        if job.kind == "presets" then
+            doc, problem = presetsModule().DecodeLegacyCopy()
+        else
+            doc, problem = decodeLegacyDocument(job.identity)
+        end
+        if doc == nil then
+            -- An unreadable scope stays a log line and creates no new key.
+            -- An unreadable preset library is a failed copy, matching the
+            -- save dialog the synchronous library copy already showed.
+            if problem == "timeout" or job.kind == "presets" then
+                noteDiskFailure(job.identity, "failed", nil)
+            end
+            finishDiskJob()
+            return
+        end
+        diskDecoded = { identity = job.identity, doc = doc }
+        if job.kind == "presets" then
+            queuePresetWrites(doc)
+        else
+            queueDiskWrites(job.identity, doc)
+        end
+        return
+    end
+    local wrote = 0
+    while wrote < Store.WRITES_PER_TICK and diskWrites[1] ~= nil do
+        local step = table.remove(diskWrites, 1)
+        local ok, reason, name = step()
+        if not ok then
+            local identity = diskDecoded and diskDecoded.identity or (diskJobs[diskJobAt] and diskJobs[diskJobAt].identity)
+            noteDiskFailure(identity, reason or "failed", name)
+            finishDiskJob()
+            return
+        end
+        wrote = wrote + 1
+    end
+    if diskWrites[1] == nil then
+        finishDiskJob()
+    end
+end
+
 -- Keys are copied out of IterateEntries before any migration write. A failed
--- list still migrates `global`. Numeric character keys are migrated from that
--- copy. A display-name `player_*` key is not read. Tracking permission is not
--- consulted: the id is already in the key.
+-- list still migrates `global` and presets. Numeric character keys are
+-- migrated from that copy. A display-name `player_*` key is not read.
+-- Tracking permission is not consulted: the id is already in the key.
+-- With the write budget on, the copies are only enqueued, in that order.
 ---@return { identity: string, reason: "size"|"failed", name: string|nil }[]
 function Store.MigrateListed()
     local listed = listStorageKeys()
@@ -1311,6 +1817,18 @@ function Store.MigrateListed()
             end
         end
     end
+    if writeBudget == true then
+        enqueueDiskJob("global")
+        enqueuePresetJob()
+        if listed ~= nil then
+            for _, key in ipairs(listed) do
+                if key:match("^player_%d+$") ~= nil then
+                    enqueueDiskJob(key)
+                end
+            end
+        end
+        return failures
+    end
     take("global")
     if listed ~= nil then
         for _, key in ipairs(listed) do
@@ -1322,13 +1840,273 @@ function Store.MigrateListed()
     return failures
 end
 
--- The bucket loader calls this once it knows the tracking id, and it finishes
--- before that scope is armed. A character the startup list never saw still
--- moves here. An identity that already has its new key is left alone.
+-- The bucket loader calls this once it knows the tracking id. A character the
+-- startup list never saw still moves here. An identity that already has its
+-- new key is left alone. With the budget on, a needed copy is only enqueued
+-- when it is not already in the batch. The loader waits for that batch.
 ---@param identity string
 ---@return { identity: string, reason: "size"|"failed", name: string|nil }|nil
 function Store.MigrateScope(identity)
+    if writeBudget == true then
+        if diskFailedIds[identity] then return nil end
+        enqueueDiskJob(identity)
+        return nil
+    end
     return migrateIdentity(identity)
+end
+
+-- The client ends a Lua callback at 1000ms, and time inside SetString counts.
+-- Import, bulk delete, and a large move used to commit every key in that click.
+-- Two commits per tick stay under the second. Shutdown is the only full drain.
+Store.WRITES_PER_TICK = 2
+local writeAlerts = {}
+local writeAlertIds = {}
+local writeScopes = {}
+local writeDeletes = {}
+local writeWaiters = {}
+local writeError = nil
+local writeErrorWaiters = nil
+-- Steps added to the current disk batch, and how many of those ran.
+-- The import dialog reads these while the queue drains.
+local writeQueued = 0
+local writeFinished = 0
+
+--- Turn on the two-commits-per-tick budget. Client startup does this.
+function Store.EnableWriteBudget()
+    writeBudget = true
+end
+
+--- Tests share this module. Drop the budget and any leftover batch so the
+--- next case still finishes a save inside the call.
+function Store.ResetWriteQueue()
+    writeBudget = false
+    writeAlerts = {}
+    writeAlertIds = {}
+    writeScopes = {}
+    writeDeletes = {}
+    writeWaiters = {}
+    writeError = nil
+    writeErrorWaiters = nil
+    writeQueued = 0
+    writeFinished = 0
+    resetDiskMigration()
+end
+
+local function writePending()
+    return writeAlerts[1] ~= nil
+        or writeScopes[1] ~= nil
+        or writeDeletes[1] ~= nil
+end
+
+-- True while a batch still owns the disk, including the tick that only
+-- delivers the finished callback. Autosave must not commit on that tick.
+---@return boolean
+function Store.WriteBusy()
+    return writeError ~= nil or writePending() or writeWaiters[1] ~= nil
+        or Store.DiskMigrationBusy()
+end
+
+local function resetWriteProgress()
+    writeQueued = 0
+    writeFinished = 0
+end
+
+local function noteWriteQueued()
+    writeQueued = writeQueued + 1
+end
+
+-- Idle is 0, 0. The import dialog reads this while the queue drains.
+---@return integer done
+---@return integer total
+function Store.WriteProgress()
+    return writeFinished, writeQueued
+end
+
+---@param key string
+---@param id integer|nil
+---@param step fun(): boolean, string|nil
+function Store.EnqueueAlertWrite(key, id, step)
+    local token = nil
+    if id ~= nil then
+        token = tostring(key) .. "\0" .. tostring(id)
+        if writeAlertIds[token] then return end
+        writeAlertIds[token] = true
+    end
+    writeAlerts[#writeAlerts + 1] = function()
+        if token ~= nil then writeAlertIds[token] = nil end
+        return step()
+    end
+    noteWriteQueued()
+end
+
+-- Latest tree wins. A scope already waiting keeps its place so a destination
+-- scope still lands before the source scope, and before any key delete.
+---@param key string
+---@param doc Watchdog.Bucket
+---@param after fun()|nil
+local function markWriteScope(key, doc, after)
+    for _, item in ipairs(writeScopes) do
+        if item.key == key then
+            item.doc = doc
+            if after ~= nil then item.after = after end
+            return
+        end
+    end
+    writeScopes[#writeScopes + 1] = { key = key, doc = doc, after = after }
+    noteWriteQueued()
+end
+
+-- Alerts, then scope trees, then deletes. A crash can leave an orphan key.
+-- It cannot leave a tree row whose key was already deleted, and it cannot
+-- leave a new row whose key was never written: the scope step runs only
+-- after the alert steps queued ahead of it.
+---@param opts { alerts: { key: string, id: integer|nil, run: fun(): boolean, string|nil }[], scopes: { key: string, doc: Watchdog.Bucket, after: fun()|nil }[], deletes: (fun(): boolean)[], onDone: (fun(ok: boolean, reason: string|nil))? }
+---@return boolean ok
+---@return string|nil reason
+---@return boolean|string mode  # true when the scope write failed, "queued" when the tick budget took it
+function Store.CommitWrites(opts)
+    opts = opts or {}
+    local alerts = opts.alerts or {}
+    local scopes = opts.scopes or {}
+    local deletes = opts.deletes or {}
+    local total = #alerts + #scopes + #deletes
+    local defer = writeBudget == true and (Store.WriteBusy() or total > Store.WRITES_PER_TICK)
+    if defer then
+        for _, item in ipairs(alerts) do
+            Store.EnqueueAlertWrite(item.key, item.id, item.run)
+        end
+        for _, scope in ipairs(scopes) do
+            markWriteScope(scope.key, scope.doc, scope.after)
+        end
+        for _, step in ipairs(deletes) do
+            writeDeletes[#writeDeletes + 1] = step
+            noteWriteQueued()
+        end
+        if opts.onDone ~= nil then
+            writeWaiters[#writeWaiters + 1] = opts.onDone
+        end
+        return true, nil, "queued"
+    end
+    for _, item in ipairs(alerts) do
+        local ok, reason = item.run()
+        if not ok then return false, reason, false end
+    end
+    for _, scope in ipairs(scopes) do
+        local ok, reason = Store.SaveScope(scope.key, scope.doc)
+        if not ok then return false, reason, true end
+        if scope.after ~= nil then scope.after() end
+    end
+    for _, step in ipairs(deletes) do
+        step()
+    end
+    return true, nil, false
+end
+
+---@param ok boolean
+---@param reason string|nil
+local function finishWriteWaiters(ok, reason)
+    local waiters = writeWaiters
+    writeWaiters = {}
+    resetWriteProgress()
+    for _, fn in ipairs(waiters) do
+        fn(ok, reason)
+    end
+end
+
+local function failWrites(reason)
+    writeAlerts = {}
+    writeAlertIds = {}
+    writeScopes = {}
+    writeDeletes = {}
+    -- Snapshot the waiters that belong to this batch. A save that arrives
+    -- before the dialog tick must not be told this batch failed.
+    writeError = reason or "failed"
+    writeErrorWaiters = writeWaiters
+    writeWaiters = {}
+end
+
+local function runOneWriteStep()
+    local step = table.remove(writeAlerts, 1)
+    if step ~= nil then
+        local ok, reason = step()
+        if not ok then
+            failWrites(reason)
+            return false
+        end
+        writeFinished = writeFinished + 1
+        return true
+    end
+    local scope = table.remove(writeScopes, 1)
+    if scope ~= nil then
+        local ok, reason = Store.SaveScope(scope.key, scope.doc)
+        if not ok then
+            failWrites(reason)
+            return false
+        end
+        if scope.after ~= nil then scope.after() end
+        writeFinished = writeFinished + 1
+        return true
+    end
+    local deleteStep = table.remove(writeDeletes, 1)
+    if deleteStep ~= nil then
+        deleteStep()
+        writeFinished = writeFinished + 1
+        return true
+    end
+    return false
+end
+
+--- A few commits, then return. The callback that finishes a batch does no
+--- sqlite of its own; the dialog and the manager rebuild land on the next tick.
+function Store.PumpWrites()
+    if Store.DiskMigrationBusy() then
+        pumpDiskMigration()
+        return
+    end
+    if writeError ~= nil then
+        local reason = writeError
+        local waiters = writeErrorWaiters or {}
+        writeError = nil
+        writeErrorWaiters = nil
+        resetWriteProgress()
+        for _, fn in ipairs(waiters) do
+            fn(false, reason)
+        end
+        return
+    end
+    if not writePending() then
+        if writeWaiters[1] ~= nil then
+            finishWriteWaiters(true)
+        else
+            resetWriteProgress()
+        end
+        return
+    end
+    local wrote = 0
+    while wrote < Store.WRITES_PER_TICK and writePending() do
+        if not runOneWriteStep() then return end
+        wrote = wrote + 1
+    end
+end
+
+--- Process exit. The one-second hook can still fire if a lot is queued; the
+--- caller pcalls this. Waiters are dropped so shutdown does not rebuild UI.
+function Store.FlushWrites()
+    local guard = 0
+    while Store.DiskMigrationBusy() and guard < 100000 do
+        guard = guard + 1
+        pumpDiskMigration()
+    end
+    guard = 0
+    while writePending() and guard < 100000 do
+        guard = guard + 1
+        if not runOneWriteStep() then break end
+    end
+    writeWaiters = {}
+    writeErrorWaiters = nil
+    writeError = nil
+    writeAlertIds = {}
+    resetWriteProgress()
 end
 
 return Store

@@ -65,23 +65,20 @@ local objectMarkerCapture = ObjectMarkerCapture.new()
 local TOAST_ANCHOR_KEY = "watchdog_toast_anchor"
 local toast = ToastStack.new(effects, {
     Load = function()
-        if PersistentDB == nil or LibNodeGraph == nil or LibNodeGraph.Json == nil then return nil end
-        local text
-        pcall(function() text = PersistentDB:GetString(TOAST_ANCHOR_KEY) end)
-        if type(text) ~= "string" or text == "" then return nil end
+        if not Store.HasDatabase() or LibNodeGraph == nil or LibNodeGraph.Json == nil then return nil end
+        local got, text = Store.ReadString(TOAST_ANCHOR_KEY)
+        if not got or type(text) ~= "string" or text == "" then return nil end
         local ok, pos = pcall(function() return LibNodeGraph.Json.Default.decode(text) end)
         if ok then return pos end
         return nil
     end,
     Save = function(pos)
-        if PersistentDB == nil or LibNodeGraph == nil or LibNodeGraph.Json == nil then return end
+        if not Store.HasDatabase() or LibNodeGraph == nil or LibNodeGraph.Json == nil then return end
         local ok, text = pcall(function() return LibNodeGraph.Json.Default.encode(pos) end)
         if ok and text ~= nil then
             -- No dialog: a toast anchor is not a scope save.
-            local setOk, stored = pcall(function()
-                return PersistentDB:SetString(TOAST_ANCHOR_KEY, text)
-            end)
-            if (not setOk or stored ~= true) and log ~= nil then
+            local setOk, stored = Store.WriteString(TOAST_ANCHOR_KEY, text)
+            if not setOk and log ~= nil then
                 log("Watchdog: toast anchor could not be saved - " .. tostring(stored))
             end
         end
@@ -179,46 +176,166 @@ local function presentLoadNotices()
     end
 end
 
+--- Unread names are known only after that scope's graphs have been decoded.
+--- The shell presents them on open. If it is already open, present now.
+---@param names string[]|nil
+local function noteDeferredUnread(names)
+    if type(names) ~= "table" or #names == 0 then return end
+    queueLoadNotice(names, nil)
+    if mux ~= nil and mux:IsVisible() then
+        presentLoadNotices()
+    end
+end
+
 ---@param fail { reason: "size"|"failed"|nil, name: string|nil }|nil
 local function queueSaveFailure(fail)
     if fail == nil then return end
     loadNotices[#loadNotices + 1] = { kind = "save", reason = fail.reason, name = fail.name }
 end
 
+local function armLoadedAlert(list, doc, key, alert)
+    local entry = Store.FindById(doc, alert.id)
+    if entry == nil then return end
+    list[#list + 1] = alert
+    runtime:AddAlert(alert.id, alert.name, alert.graph, alert.enabled, key, entry)
+end
+
+-- Assigned after the global tree is read. The bucket loader and the
+-- post-copy load both fill these.
+local document = Store.Empty()
+local restored = {}
+local globalLoadPending = false
+local charLoadPending = false
+
+local function applyInfoboxAnchor()
+    local ax, ay = Store.LoadInfoBoxAnchor()
+    -- The legacy document still holds the point until migration writes the plain key.
+    if ax == nil and type(document.infoboxAnchor) == "table" then
+        ax, ay = document.infoboxAnchor.x, document.infoboxAnchor.y
+    end
+    if type(ax) == "number" and type(ay) == "number" then
+        runtime.infobox:SetAnchor(ax, ay)
+    end
+end
+
+local function queueCharacterLoads()
+    if charScope == nil then return end
+    local key = charScope.key
+    local playerDoc = charScope.doc
+    local alerts = charScope.alerts
+    Store.QueueAlertLoads(key, playerDoc, function(alert)
+        armLoadedAlert(alerts, playerDoc, key, alert)
+    end, noteDeferredUnread, function()
+        return runtime.buckets[key] ~= nil
+    end)
+end
+
+local function loadGlobalAfterCopy()
+    local loaded, globalUnread, globalProblem, globalSplit = Store.ReadScopeTree("global")
+    -- Keep the same table so api.document and the manager scopes stay live.
+    for key in pairs(document) do
+        document[key] = nil
+    end
+    for key, value in pairs(loaded) do
+        document[key] = value
+    end
+    queueLoadNotice(globalUnread, globalProblem)
+    restored = {}
+    if globalSplit then
+        Store.QueueAlertLoads("global", document, function(alert)
+            armLoadedAlert(restored, document, "global", alert)
+        end, noteDeferredUnread)
+    end
+    applyInfoboxAnchor()
+end
+
+
+-- Character copies that failed while that Bucket was not loaded. The load
+-- that later arms the character shows the dialog.
+local pendingCharacterFailures = {}
+
+local function noteDiskMigrationFailures()
+    for _, fail in ipairs(Store.TakeDiskMigrationFailures()) do
+        if fail.identity == "global" or fail.identity == "presets" then
+            queueSaveFailure(fail)
+        else
+            pendingCharacterFailures[fail.identity] = fail
+        end
+    end
+end
+
+-- Read this character after the copy batch. A failed copy uses the legacy
+-- document, strips graphs so those alerts do not fire, and shows the dialog.
+local function armCharacterScope()
+    if charScope == nil then return end
+    local key = charScope.key
+    local fail = pendingCharacterFailures[key]
+    if fail ~= nil then
+        pendingCharacterFailures[key] = nil
+        queueSaveFailure(fail)
+    end
+    local playerDoc, unread, problem, split = Store.ReadScopeTree(key)
+    queueLoadNotice(unread, problem)
+    presentLoadNotices()
+    charScope.doc = playerDoc
+    charScope.alerts = charScope.alerts or {}
+    if split then
+        queueCharacterLoads()
+    end
+end
+
+local function finishDiskMigrationIfIdle()
+    if Store.DiskMigrationBusy() then return end
+    noteDiskMigrationFailures()
+    if globalLoadPending then
+        globalLoadPending = false
+        loadGlobalAfterCopy()
+    end
+    if charLoadPending then
+        charLoadPending = false
+        armCharacterScope()
+    end
+    presentLoadNotices()
+end
+
 runtime:SetBucketLoader(function(trackingId)
     local key = Store.PlayerKey(trackingId)
     -- Disk migration finishes before this scope is armed. A character the
     -- startup list did not see (the list failed, or they were not on disk
-    -- yet) moves here. A failure uses the old document and tells the player.
-    queueSaveFailure(Store.MigrateScope(key))
-    local playerDoc, unread, problem, restoredChar = Store.LoadScope(key)
-    queueLoadNotice(unread, problem)
-    presentLoadNotices()
-    for _, alert in ipairs(restoredChar) do
-        alert.entry = Store.FindById(playerDoc, alert.id)
+    -- yet) is enqueued here. If that copy is already in the batch, wait.
+    Store.MigrateScope(key)
+    charScope = {
+        key = key,
+        displayName = playerIdentity:DisplayName(),
+        doc = Store.Empty(),
+        alerts = {},
+    }
+    if Store.DiskMigrationBusy() then
+        charLoadPending = true
+        return {}
     end
-    charScope = { key = key, displayName = playerIdentity:DisplayName(), doc = playerDoc, alerts = restoredChar }
-    return restoredChar
+    armCharacterScope()
+    return {}
 end)
 
--- List keys, then move global and every numeric character scope. A character
--- that does not fit is only logged here. The dialog waits until that scope is armed.
+-- Budget on before the list, so startup only enqueues the copies.
+-- Decode and the split-key writes wait for later logic ticks.
+Store.EnableWriteBudget()
+
+-- List keys, then enqueue global, presets, and every numeric character
+-- scope. A character that does not fit is only logged here. The dialog
+-- waits until that scope is armed.
 local migrationFailures = Store.MigrateListed()
 for _, fail in ipairs(migrationFailures) do
     if fail.identity == "global" then
         queueSaveFailure(fail)
     end
 end
--- The library does not need the key list. An index that does not fit is
--- queued here and shown when the shell opens. The legacy value is not written.
-queueSaveFailure(Presets.Migrate())
 
-local document, globalUnread, globalProblem, restored = Store.LoadScope("global")
-queueLoadNotice(globalUnread, globalProblem)
-
-for _, alert in ipairs(restored) do
-    local entry = Store.FindById(document, alert.id)
-    runtime:AddAlert(alert.id, alert.name, alert.graph, alert.enabled, "global", entry)
+if Store.DiskMigrationBusy() then
+    globalLoadPending = true
+else
+    loadGlobalAfterCopy()
 end
 
 local editor = Editor.new(registry, runtime)
@@ -254,15 +371,8 @@ runtime:SetEnabledResolver(function(id, bucketKey)
     return true
 end)
 
-do
-    local ax, ay = Store.LoadInfoBoxAnchor()
-    -- The legacy document still holds the point until migration writes the plain key.
-    if ax == nil and type(document.infoboxAnchor) == "table" then
-        ax, ay = document.infoboxAnchor.x, document.infoboxAnchor.y
-    end
-    if type(ax) == "number" and type(ay) == "number" then
-        runtime.infobox:SetAnchor(ax, ay)
-    end
+if not globalLoadPending then
+    applyInfoboxAnchor()
 end
 runtime.infobox:SetPersistence({
     SaveAnchor = function(x, y)
@@ -347,6 +457,11 @@ end
 ---@param entryId integer
 local function navOpenAlert(scopeKey, entryId)
     local a = resolveAlert(scopeKey, entryId)
+    if a == nil then
+        -- Still queued. One graph in this click, then the row can open.
+        Store.RunQueuedAlert(scopeKey, entryId)
+        a = resolveAlert(scopeKey, entryId)
+    end
     if a == nil then return end
     local entry = Store.FindById(a.doc, entryId)
     -- A missing or unreadable alert key is not in the restored list, so this
@@ -415,6 +530,7 @@ edits = ScopeEdits.new({
     end,
     onSaveFailed = reportFailedSave,
 })
+Store.EnableWriteBudget()
 
 -- The Scope module returns one result. This applies it. The module does not
 -- show, hide, or rename the Editor, and it does not call navBack.
@@ -612,11 +728,37 @@ manager = Manager.new({
         applyEditor(result)
         return ok, report
     end,
+    onImportProgress = function()
+        return edits:DiskProgress()
+    end,
+    diskMigration = function()
+        local done, total = Store.DiskMigrationProgress()
+        return Store.DiskMigrationBusy(), done, total
+    end,
+    writeQueue = function()
+        -- Disk migration keeps its own job counts. After that batch, a queued
+        -- bulk delete or move reports write-queue steps on the same strip.
+        if Store.DiskMigrationBusy() then
+            return false, 0, 0
+        end
+        local done, total = Store.WriteProgress()
+        return Store.WriteBusy(), done, total
+    end,
     -- Parent dialogs to the shell so reload destroys them too.
     windowParent = function()
         return mux ~= nil and mux.rootLayer or nil
     end,
 })
+
+-- A large import finishes across later ticks. The paste dialog stays up
+-- until this runs.
+edits.onDiskSettled = function(ok, report)
+    if ok then
+        manager:FinishImport(report)
+    else
+        manager:DismissDialogs()
+    end
+end
 
 mux = Shell.new({
     x = -math.floor(Theme.WINDOW_W / 2),
@@ -692,6 +834,17 @@ persistNow = function()
 end
 
 local function onLogic()
+    -- Two restores, then two commits. A full drain here would cross the
+    -- client's one-second callback limit.
+    -- A decode tick writes nothing. A write tick commits two keys. Alert
+    -- graphs wait until that copy has finished or failed.
+    if not Store.DiskMigrationBusy() then
+        pcall(function() Store.PumpAlertLoads(Store.LOADS_PER_TICK) end)
+    end
+    pcall(function() Store.PumpWrites() end)
+    pcall(finishDiskMigrationIfIdle)
+    pcall(function() manager:RefreshImportProgress() end)
+    pcall(function() manager:RefreshDiskMigrationProgress() end)
     pcall(function() runtime:Update() end)
     -- A tracking revoke discards the character bucket. Leave the editor if it was bound there.
     if boundScope ~= nil and boundScope.key ~= "global" then
@@ -846,6 +999,7 @@ function api.Stop()
         pcall(function() runtime.objectMarkerCapture:Cancel() end)
     end
     HubLayers.Stop()
+    pcall(function() Store.FlushWrites() end)
     pcall(persistNow)
     pcall(function() Event.Logic.Unsubscribe(Events.Logic) end)
     pcall(function() Event.Draw.Unsubscribe(Events.Draw) end)
@@ -938,6 +1092,7 @@ print("Watchdog editor loaded")
 
 -- ADR-0008: Save here, but let the client destroy the UI tree.
 function PluginShutdown()
+    pcall(function() Store.FlushWrites() end)
     pcall(persistNow)
     -- Unsubscribe only. Destroying the settings page here is the shutdown crash.
     HubLayers.Unbind()

@@ -149,13 +149,14 @@ function TestPaletteGates:testClosedGatesAreUnavailableOnceAndCannotBePlaced()
     luaunit.assertEquals(self:countNamed("Player Chat"), 0)
     luaunit.assertEquals(self:countNamed("Shortest Path"), 0)
 
-    -- Permanent rows stay on the unfiltered list only, and the old chat-injection row is gone.
+    -- Text to Speech stays on the unfiltered list only. The other missing-API
+    -- names are not rows, and the old chat-injection row is gone.
     self.palette:Open(self.registry, nil, OPTS)
-    luaunit.assertEquals(self:rowNamed("Overhead Text").description, "no overhead-text event")
-    luaunit.assertEquals(self:rowNamed("Sound Fired").description, "no sound-played event")
-    luaunit.assertEquals(self:rowNamed("Overhead").description, "no overhead-text API")
-    luaunit.assertEquals(self:rowNamed("Request Focus").description, "no focus-request API")
-    luaunit.assertEquals(self:rowNamed("Text to Speech").description, "needs file write")
+    luaunit.assertEquals(self:rowNamed("Text to Speech").description, "needs API support")
+    luaunit.assertNil(self:rowNamed("Overhead Text"))
+    luaunit.assertNil(self:rowNamed("Sound Fired"))
+    luaunit.assertNil(self:rowNamed("Overhead"))
+    luaunit.assertNil(self:rowNamed("Request Focus"))
     for _, row in ipairs(itemRows(self.palette.rows)) do
         luaunit.assertNotEquals(row.description, "no chat-injection API")
     end
@@ -201,7 +202,7 @@ function TestPaletteGates:testOpeningTheGatesMakesTheSameRowsPlaceable()
     luaunit.assertEquals(self:rowNamed("Game Message", "action").typeKey, "action.game_message")
     luaunit.assertEquals(self:rowNamed("Player Chat").typeKey, "trigger.player_chat")
     luaunit.assertEquals(self:rowNamed("Shortest Path").typeKey, "action.shortest_path")
-    luaunit.assertEquals(self:countNamed("Overhead Text"), 0)
+    luaunit.assertEquals(self:countNamed("Text to Speech"), 0)
 end
 
 return TestPaletteGates

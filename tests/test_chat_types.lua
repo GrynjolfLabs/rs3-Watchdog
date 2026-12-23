@@ -1,4 +1,5 @@
--- Chat type groups (#56): curated group→id maps; Any is the union of that trigger's groups.
+-- Chat type groups (#56). Player Chat Any is the union of its groups.
+-- Game Message Any is every chat type those groups do not list.
 
 local luaunit = require("luaunit")
 local ChatTypes = require("src/chat_types")
@@ -8,7 +9,7 @@ TestChatTypesChoices = {}
 function TestChatTypesChoices:testGameMessageChoicesLeadWithAny()
     local choices = ChatTypes.Choices(ChatTypes.GAME_MESSAGE)
     luaunit.assertEquals(choices[1], { value = "any", label = "Any" })
-    luaunit.assertEquals(#choices, 8)
+    luaunit.assertEquals(#choices, 7)
 end
 
 function TestChatTypesChoices:testPlayerChatChoicesLeadWithAny()
@@ -20,33 +21,43 @@ end
 TestChatTypesMatcher = {}
 
 function TestChatTypesMatcher:setUp()
-    self.game = ChatTypes.Matcher(ChatTypes.GAME_MESSAGE)
+    self.game = ChatTypes.MatchesGameMessage
     self.player = ChatTypes.Matcher(ChatTypes.PLAYER_CHAT)
 end
 
 function TestChatTypesMatcher:testNamedGroupMatchesOnlyItsIds()
-    luaunit.assertTrue(self.game("examine", 27))
-    luaunit.assertTrue(self.game("examine", 28))
-    luaunit.assertTrue(self.game("examine", 29))
-    luaunit.assertFalse(self.game("examine", 0)) -- Game, not Examine
+    -- Broadcast is the multi-id Game Message group. Examine is not a group.
+    luaunit.assertTrue(self.game("broadcast", 115))
+    luaunit.assertTrue(self.game("broadcast", 125))
+    luaunit.assertTrue(self.game("broadcast", 127))
+    luaunit.assertTrue(self.game("broadcast", 137))
+    luaunit.assertTrue(self.game("broadcast", 138))
+    luaunit.assertTrue(self.game("broadcast", 139))
+    luaunit.assertFalse(self.game("broadcast", 0)) -- Game, not Broadcast
+    luaunit.assertTrue(self.game("game", 0))
+    luaunit.assertFalse(self.game("game", 27))
+    luaunit.assertFalse(self.game("game", 28))
+    luaunit.assertFalse(self.game("game", 29))
 end
 
-function TestChatTypesMatcher:testAnyIsUnionOfOwnGroups()
-    for _, id in ipairs({ 0, 27, 116, 115, 109, 5, 126 }) do
+function TestChatTypesMatcher:testGameMessageAnyIsEveryNonPlayerLine()
+    for _, id in ipairs({ 0, 116, 115, 109, 5, 126, 27, 29, 99 }) do
         luaunit.assertTrue(self.game("any", id))
     end
-    -- A Player Chat id does not leak into Game Message's Any.
+    -- Public and clan are player chat lines.
     luaunit.assertFalse(self.game("any", 2))
     luaunit.assertFalse(self.game("any", 41))
 end
 
 function TestChatTypesMatcher:testNilGroupKeyBehavesAsAny()
     luaunit.assertTrue(self.game(nil, 0))
-    luaunit.assertFalse(self.game(nil, 2)) -- still bounded to Game Message's union
+    luaunit.assertTrue(self.game(nil, 29))
+    luaunit.assertFalse(self.game(nil, 2))
 end
 
-function TestChatTypesMatcher:testUnknownGroupKeyFallsBackToUnion()
+function TestChatTypesMatcher:testUnknownGroupKeyBehavesAsAny()
     luaunit.assertTrue(self.game("bogus", 0))
+    luaunit.assertTrue(self.game("bogus", 99))
     luaunit.assertFalse(self.game("bogus", 2))
 end
 

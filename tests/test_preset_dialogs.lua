@@ -1384,12 +1384,21 @@ function TestSavePresetDialog:testRootPutsTheNameAndMarkButtonAboveAFixedHeader(
 
     local header = self:findText("Variable")
     local valueHeader = self:findText("Default value")
-    local actions = self:findText("Actions")
     local markText = self:findText("Hold - New Hold: hold")
     local value = self:findText("4")
     luaunit.assertNotNil(header)
     luaunit.assertNotNil(valueHeader)
-    luaunit.assertNotNil(actions)
+    -- The remove column has no "Actions" title. The button is enough, and the
+    -- blank cell keeps that column's place in the fixed header.
+    luaunit.assertNil(self:findText("Actions"))
+    local actionHeader = nil
+    for _, widget in ipairs(self.texts) do
+        if not widget.destroyed and widget.parent == header.parent and widget.content == "" then
+            actionHeader = widget
+            break
+        end
+    end
+    luaunit.assertNotNil(actionHeader)
     luaunit.assertNotNil(markText)
     luaunit.assertNotNil(value)
     luaunit.assertTrue(mark.root.hidden == true)
@@ -1397,7 +1406,7 @@ function TestSavePresetDialog:testRootPutsTheNameAndMarkButtonAboveAFixedHeader(
     luaunit.assertEquals(self:topY(header), self:topY(mark))
     luaunit.assertFalse(self:insideScroll(header))
     luaunit.assertFalse(self:insideScroll(valueHeader))
-    luaunit.assertFalse(self:insideScroll(actions))
+    luaunit.assertFalse(self:insideScroll(actionHeader))
     luaunit.assertTrue(self:insideScroll(markText))
     luaunit.assertTrue(self:insideScroll(value))
     luaunit.assertEquals(header.parent.width, markText.parent.width)

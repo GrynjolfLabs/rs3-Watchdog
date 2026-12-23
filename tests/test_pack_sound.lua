@@ -427,7 +427,8 @@ function TestPackSoundControl:withSounds(sounds, fn)
 end
 
 function TestPackSoundControl:testBuiltinRowListsSoundNamesAndStoresTheId()
-    self:withSounds({ WHISTLE = 3, BELL = 7 }, function()
+    -- pairs yields id, then name. Field access is still id.Sound.NAME elsewhere.
+    self:withSounds({ [3] = "WHISTLE", [7] = "BELL" }, function()
         local host = self.FakeHost.new(50)
         self.control.Press(host, { kind = "builtin", pinName = "soundId", value = 50 })
         luaunit.assertEquals(host.mounted.kind, "dropdown")
@@ -440,7 +441,7 @@ function TestPackSoundControl:testBuiltinRowListsSoundNamesAndStoresTheId()
 end
 
 function TestPackSoundControl:testBuiltinRowShowsTheNameForTheStoredId()
-    self:withSounds({ BELL = 7 }, function()
+    self:withSounds({ [7] = "BELL" }, function()
         luaunit.assertEquals(self.control.Display({ kind = "builtin", value = 7 }), "BELL")
         luaunit.assertEquals(self.control.Display({ kind = "builtin", value = 50 }), "")
     end)
