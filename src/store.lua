@@ -8,6 +8,8 @@
 -- pass the scope identity. This module maps it to the stored name. While the new key is
 -- absent, load still reads the un-prefixed document. Saves write the new keys and leave
 -- that document where it is, so a later edit cannot copy a deleted alert back.
+-- With the write budget on, startup only enqueues the global copy. A logic tick
+-- then decodes that document or writes two keys.
 --
 -- `id` is identity: every op keys on `id`, never `name` (display text, not unique). Alerts
 -- carry Serialize `graph` + `layout`; groups carry `children`. Layout is an array of
@@ -1076,6 +1078,10 @@ function Store.TransferAlerts(srcIdentity, srcDoc, destIdentity, destDoc, destEn
     return true
 end
 
+-- Off in tests, so a save still finishes inside the call. main turns it on.
+-- Disk migration reads this too: with the budget on, startup only enqueues.
+local writeBudget = false
+
 -- Only the old numeric character keys are still documents. A display-name
 -- `player_*` key is not a scope.
 ---@param identity string
@@ -1323,6 +1329,9 @@ end
 ---@param limit integer|nil
 ---@return integer
 function Store.PumpAlertLoads(limit)
+    -- Deserialize and migration writes must not share a tick. The copy
+    -- batch finishes or fails before any queued graph is restored.
+    if Store.DiskMigrationBusy() then return 0 end
     local cap = limit or Store.LOADS_PER_TICK
     local decoded = 0
     while decoded < cap and loadQueue[1] ~= nil do
@@ -1341,6 +1350,7 @@ end
 ---@param id integer
 ---@return boolean armed
 function Store.RunQueuedAlert(identity, id)
+    if Store.DiskMigrationBusy() then return false end
     for i, job in ipairs(loadQueue) do
         if job.identity == identity and job.entry.id == id then
             table.remove(loadQueue, i)
@@ -1491,10 +1501,184 @@ local function listStorageKeys()
     return keys
 end
 
+-- Disk-migration jobs waiting for a logic tick. Startup only lists and
+-- enqueues. A later tick decodes one document or writes two keys.
+local diskJobs = {}
+local diskJobAt = 1
+local diskDecoded = nil
+local diskWrites = {}
+local diskFailures = {}
+local diskQueued = 0
+local diskFinished = 0
+
+local function resetDiskMigration()
+    diskJobs = {}
+    diskJobAt = 1
+    diskDecoded = nil
+    diskWrites = {}
+    diskFailures = {}
+    diskQueued = 0
+    diskFinished = 0
+end
+
+-- True while a listed copy is still waiting to decode or write. The load
+-- queue stays idle until this is false.
+---@return boolean
+function Store.DiskMigrationBusy()
+    return diskJobs[diskJobAt] ~= nil or diskDecoded ~= nil or diskWrites[1] ~= nil
+end
+
+---@return integer done
+---@return integer total
+function Store.DiskMigrationProgress()
+    return diskFinished, diskQueued
+end
+
+-- Failures from jobs that already finished. The caller shows a global
+-- failure and logs a character failure.
+---@return { identity: string, reason: "size"|"failed", name: string|nil }[]
+function Store.TakeDiskMigrationFailures()
+    local failures = diskFailures
+    diskFailures = {}
+    return failures
+end
+
+-- A missing new key plus a non-empty legacy value is work. The bytes are
+-- not decoded here.
+---@param identity string
+---@return boolean
+local function diskCopyNeeded(identity)
+    if not legacyIdentity(identity) or not newScopeAbsent(identity) then return false end
+    local text
+    local got = pcall(function() text = PersistentDB:GetString(identity) end)
+    return got and type(text) == "string" and text ~= ""
+end
+
+---@param identity string
+local function enqueueDiskJob(identity)
+    if not diskCopyNeeded(identity) then return end
+    diskJobs[#diskJobs + 1] = { identity = identity }
+    diskQueued = diskQueued + 1
+end
+
+-- JSON only. Graphs and Layout stay as they sit. Deserialize waits for the
+-- load queue after the copy batch.
+---@param identity string
+---@return Watchdog.Bucket|nil doc
+---@return "unreadable"|"timeout"|nil problem
+local function decodeLegacyDocument(identity)
+    local text
+    local got = pcall(function() text = PersistentDB:GetString(identity) end)
+    if not got then return nil, "timeout" end
+    if type(text) ~= "string" or text == "" then return nil, "unreadable" end
+    local c = codec()
+    if c == nil then return nil, "unreadable" end
+    local decodedOk, decoded = pcall(function() return c.decode(text) end)
+    if not decodedOk then
+        if log ~= nil then
+            log("Watchdog: saved bucket '" .. identity .. "' decode failed - " .. tostring(decoded))
+        end
+        return nil, "timeout"
+    end
+    if type(decoded) ~= "table" then
+        if log ~= nil then
+            log("Watchdog: saved bucket '" .. identity .. "' unreadable, left on disk - " .. tostring(decoded))
+        end
+        return nil, "unreadable"
+    end
+    decoded.version = decoded.version or DOC_VERSION
+    decoded.entries = decoded.entries or {}
+    stripEntryNames(decoded.entries)
+    return decoded, nil
+end
+
+---@param identity string
+---@param reason "size"|"failed"
+---@param name string|nil
+local function noteDiskFailure(identity, reason, name)
+    diskFailures[#diskFailures + 1] = { identity = identity, reason = reason, name = name }
+    if log ~= nil then
+        log("Watchdog: could not migrate scope '" .. tostring(identity) .. "'")
+    end
+end
+
+local function finishDiskJob()
+    diskDecoded = nil
+    diskWrites = {}
+    diskJobAt = diskJobAt + 1
+    diskFinished = diskFinished + 1
+end
+
+-- Writes for one scope: infobox when this is global, then each alert key,
+-- then the scope key. The scope key is last so a later load never lists an
+-- alert whose graph was not written.
+---@param identity string
+---@param doc Watchdog.Bucket
+local function queueDiskWrites(identity, doc)
+    diskWrites = {}
+    if identity == "global" then
+        diskWrites[#diskWrites + 1] = function()
+            if not moveInfoboxAnchor(doc) then
+                return false, "failed"
+            end
+            return true
+        end
+    end
+    for _, entry in ipairs(Store.Leaves(doc)) do
+        local saved = entry
+        diskWrites[#diskWrites + 1] = function()
+            local ok, reason = Store.SaveAlert(identity, saved)
+            if not ok then return false, reason or "failed", saved.name end
+            return true
+        end
+    end
+    diskWrites[#diskWrites + 1] = function()
+        local ok, reason = Store.SaveScope(identity, doc)
+        if not ok then return false, reason or "failed" end
+        return true
+    end
+end
+
+-- One tick: decode the next document, or write two keys. Never both.
+local function pumpDiskMigration()
+    if diskDecoded == nil and diskWrites[1] == nil then
+        local job = diskJobs[diskJobAt]
+        if job == nil then return end
+        local doc, problem = decodeLegacyDocument(job.identity)
+        if doc == nil then
+            if problem == "timeout" then
+                noteDiskFailure(job.identity, "failed", nil)
+            end
+            finishDiskJob()
+            return
+        end
+        diskDecoded = { identity = job.identity, doc = doc }
+        queueDiskWrites(job.identity, doc)
+        return
+    end
+    local wrote = 0
+    while wrote < Store.WRITES_PER_TICK and diskWrites[1] ~= nil do
+        local step = table.remove(diskWrites, 1)
+        local ok, reason, name = step()
+        if not ok then
+            local identity = diskDecoded and diskDecoded.identity or (diskJobs[diskJobAt] and diskJobs[diskJobAt].identity)
+            noteDiskFailure(identity, reason or "failed", name)
+            finishDiskJob()
+            return
+        end
+        wrote = wrote + 1
+    end
+    if diskWrites[1] == nil then
+        finishDiskJob()
+    end
+end
+
 -- Keys are copied out of IterateEntries before any migration write. A failed
 -- list still migrates `global`. Numeric character keys are migrated from that
 -- copy. A display-name `player_*` key is not read. Tracking permission is not
 -- consulted: the id is already in the key.
+-- With the write budget on, `global` is only enqueued. Character copies stay
+-- on this call until the later batch ticket.
 ---@return { identity: string, reason: "size"|"failed", name: string|nil }[]
 function Store.MigrateListed()
     local listed = listStorageKeys()
@@ -1511,7 +1695,11 @@ function Store.MigrateListed()
             end
         end
     end
-    take("global")
+    if writeBudget == true then
+        enqueueDiskJob("global")
+    else
+        take("global")
+    end
     if listed ~= nil then
         for _, key in ipairs(listed) do
             if key:match("^player_%d+$") ~= nil then
@@ -1535,9 +1723,6 @@ end
 -- Import, bulk delete, and a large move used to commit every key in that click.
 -- Two commits per tick stay under the second. Shutdown is the only full drain.
 Store.WRITES_PER_TICK = 2
-
--- Off in tests, so a save still finishes inside the call. main turns it on.
-local writeBudget = false
 local writeAlerts = {}
 local writeAlertIds = {}
 local writeScopes = {}
@@ -1567,6 +1752,7 @@ function Store.ResetWriteQueue()
     writeErrorWaiters = nil
     writeQueued = 0
     writeFinished = 0
+    resetDiskMigration()
 end
 
 local function writePending()
@@ -1579,6 +1765,7 @@ end
 -- delivers the finished callback. Autosave must not commit on that tick.
 function Store.WriteBusy()
     return writeError ~= nil or writePending() or writeWaiters[1] ~= nil
+        or Store.DiskMigrationBusy()
 end
 
 local function resetWriteProgress()
@@ -1734,6 +1921,10 @@ end
 -- A few commits, then return. The callback that finishes a batch does no
 -- sqlite of its own; the dialog and the manager rebuild land on the next tick.
 function Store.PumpWrites()
+    if Store.DiskMigrationBusy() then
+        pumpDiskMigration()
+        return
+    end
     if writeError ~= nil then
         local reason = writeError
         local waiters = writeErrorWaiters or {}
@@ -1764,6 +1955,11 @@ end
 -- caller pcalls this. Waiters are dropped so shutdown does not rebuild UI.
 function Store.FlushWrites()
     local guard = 0
+    while Store.DiskMigrationBusy() and guard < 100000 do
+        guard = guard + 1
+        pumpDiskMigration()
+    end
+    guard = 0
     while writePending() and guard < 100000 do
         guard = guard + 1
         if not runOneWriteStep() then break end

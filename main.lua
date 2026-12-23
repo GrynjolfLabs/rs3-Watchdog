@@ -203,11 +203,84 @@ local function armLoadedAlert(list, doc, key, alert)
     runtime:AddAlert(alert.id, alert.name, alert.graph, alert.enabled, key, entry)
 end
 
+-- Assigned after the global tree is read. The bucket loader and the
+-- post-copy load both fill these.
+local document = Store.Empty()
+local restored = {}
+local globalLoadPending = false
+local charLoadPending = false
+
+local function applyInfoboxAnchor()
+    local ax, ay = Store.LoadInfoBoxAnchor()
+    -- The legacy document still holds the point until migration writes the plain key.
+    if ax == nil and type(document.infoboxAnchor) == "table" then
+        ax, ay = document.infoboxAnchor.x, document.infoboxAnchor.y
+    end
+    if type(ax) == "number" and type(ay) == "number" then
+        runtime.infobox:SetAnchor(ax, ay)
+    end
+end
+
+local function queueCharacterLoads()
+    if charScope == nil then return end
+    local key = charScope.key
+    local playerDoc = charScope.doc
+    local alerts = charScope.alerts
+    Store.QueueAlertLoads(key, playerDoc, function(alert)
+        armLoadedAlert(alerts, playerDoc, key, alert)
+    end, noteDeferredUnread, function()
+        return runtime.buckets[key] ~= nil
+    end)
+end
+
+local function loadGlobalAfterCopy()
+    local loaded, globalUnread, globalProblem, globalSplit = Store.ReadScopeTree("global")
+    -- Keep the same table so api.document and the manager scopes stay live.
+    for key in pairs(document) do
+        document[key] = nil
+    end
+    for key, value in pairs(loaded) do
+        document[key] = value
+    end
+    queueLoadNotice(globalUnread, globalProblem)
+    restored = {}
+    if globalSplit then
+        Store.QueueAlertLoads("global", document, function(alert)
+            armLoadedAlert(restored, document, "global", alert)
+        end, noteDeferredUnread)
+    end
+    applyInfoboxAnchor()
+end
+
+
+local function noteDiskMigrationFailures()
+    for _, fail in ipairs(Store.TakeDiskMigrationFailures()) do
+        if fail.identity == "global" then
+            queueSaveFailure(fail)
+        end
+    end
+end
+
+local function finishDiskMigrationIfIdle()
+    if Store.DiskMigrationBusy() then return end
+    noteDiskMigrationFailures()
+    if globalLoadPending then
+        globalLoadPending = false
+        loadGlobalAfterCopy()
+    end
+    if charLoadPending then
+        charLoadPending = false
+        queueCharacterLoads()
+    end
+    presentLoadNotices()
+end
+
 runtime:SetBucketLoader(function(trackingId)
     local key = Store.PlayerKey(trackingId)
     -- Disk migration finishes before this scope is armed. A character the
     -- startup list did not see (the list failed, or they were not on disk
     -- yet) moves here. A failure uses the old document and tells the player.
+    -- Character copies stay on this call until the later batch ticket.
     queueSaveFailure(Store.MigrateScope(key))
     local playerDoc, unread, problem, split = Store.ReadScopeTree(key)
     queueLoadNotice(unread, problem)
@@ -215,14 +288,18 @@ runtime:SetBucketLoader(function(trackingId)
     local alerts = {}
     charScope = { key = key, displayName = playerIdentity:DisplayName(), doc = playerDoc, alerts = alerts }
     if split then
-        Store.QueueAlertLoads(key, playerDoc, function(alert)
-            armLoadedAlert(alerts, playerDoc, key, alert)
-        end, noteDeferredUnread, function()
-            return runtime.buckets[key] ~= nil
-        end)
+        if Store.DiskMigrationBusy() then
+            charLoadPending = true
+        else
+            queueCharacterLoads()
+        end
     end
     return {}
 end)
+
+-- Budget on before the list, so startup only enqueues the global copy.
+-- Decode and the split-key writes wait for later logic ticks.
+Store.EnableWriteBudget()
 
 -- List keys, then move global and every numeric character scope. A character
 -- that does not fit is only logged here. The dialog waits until that scope is armed.
@@ -236,13 +313,10 @@ end
 -- queued here and shown when the shell opens. The legacy value is not written.
 queueSaveFailure(Presets.Migrate())
 
-local document, globalUnread, globalProblem, globalSplit = Store.ReadScopeTree("global")
-queueLoadNotice(globalUnread, globalProblem)
-local restored = {}
-if globalSplit then
-    Store.QueueAlertLoads("global", document, function(alert)
-        armLoadedAlert(restored, document, "global", alert)
-    end, noteDeferredUnread)
+if Store.DiskMigrationBusy() then
+    globalLoadPending = true
+else
+    loadGlobalAfterCopy()
 end
 
 local editor = Editor.new(registry, runtime)
@@ -278,15 +352,8 @@ runtime:SetEnabledResolver(function(id, bucketKey)
     return true
 end)
 
-do
-    local ax, ay = Store.LoadInfoBoxAnchor()
-    -- The legacy document still holds the point until migration writes the plain key.
-    if ax == nil and type(document.infoboxAnchor) == "table" then
-        ax, ay = document.infoboxAnchor.x, document.infoboxAnchor.y
-    end
-    if type(ax) == "number" and type(ay) == "number" then
-        runtime.infobox:SetAnchor(ax, ay)
-    end
+if not globalLoadPending then
+    applyInfoboxAnchor()
 end
 runtime.infobox:SetPersistence({
     SaveAnchor = function(x, y)
@@ -645,6 +712,10 @@ manager = Manager.new({
     onImportProgress = function()
         return edits:DiskProgress()
     end,
+    diskMigration = function()
+        local done, total = Store.DiskMigrationProgress()
+        return Store.DiskMigrationBusy(), done, total
+    end,
     -- Parent dialogs to the shell so reload destroys them too.
     windowParent = function()
         return mux ~= nil and mux.rootLayer or nil
@@ -737,9 +808,15 @@ end
 local function onLogic()
     -- Two restores, then two commits. A full drain here would cross the
     -- client's one-second callback limit.
-    pcall(function() Store.PumpAlertLoads(Store.LOADS_PER_TICK) end)
+    -- A decode tick writes nothing. A write tick commits two keys. Alert
+    -- graphs wait until that copy has finished or failed.
+    if not Store.DiskMigrationBusy() then
+        pcall(function() Store.PumpAlertLoads(Store.LOADS_PER_TICK) end)
+    end
     pcall(function() Store.PumpWrites() end)
+    pcall(finishDiskMigrationIfIdle)
     pcall(function() manager:RefreshImportProgress() end)
+    pcall(function() manager:RefreshDiskMigrationProgress() end)
     pcall(function() runtime:Update() end)
     -- A tracking revoke discards the character bucket. Leave the editor if it was bound there.
     if boundScope ~= nil and boundScope.key ~= "global" then

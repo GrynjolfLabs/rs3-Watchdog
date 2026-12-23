@@ -62,6 +62,7 @@ Manager.__index = Manager
 ---@field onExportEntries fun(scopeKey: string, ids: integer[]|nil): boolean, string  # nil ids = whole scope; err or json
 ---@field onImportJson fun(scopeKey: string, text: string): boolean, Watchdog.ImportReport|string
 ---@field onImportProgress (fun(): integer, integer)|nil  # done, total while a queued import saves
+---@field diskMigration (fun(): boolean, integer, integer)|nil  # busy, finished jobs, jobs queued
 ---@field windowParent fun(): any|nil  # parent Layer for Dialogs (mux.rootLayer - plugin-owned)
 
 ---@param opts Watchdog.ManagerOpts|nil
@@ -83,6 +84,7 @@ function Manager.new(opts)
         onExportEntries = opts and opts.onExportEntries,
         onImportJson = opts and opts.onImportJson,
         onImportProgress = opts and opts.onImportProgress,
+        diskMigration = opts and opts.diskMigration,
         windowParent = opts and opts.windowParent,
         activeScope = nil,          -- nil ⇒ first scope (Global)
         moveMode = false,
@@ -109,13 +111,45 @@ function Manager.new(opts)
         rowSpriteButtons = {},      -- PrettyUI row controls (tooltips parent to overlay)
         rowTooltipHosts = {},       -- native row Panels with a PrettyUI tooltip context
         lastSignature = nil,
+        migrationLabel = nil,
+        migrationSlider = nil,
     }, Manager)
     return self
+end
+
+local DISK_MIGRATION_MESSAGE = "Alerts are being moved."
+
+---@return boolean busy
+---@return integer done
+---@return integer total
+function Manager:_diskMigrationState()
+    if self.diskMigration == nil then return false, 0, 0 end
+    local ok, busy, done, total = pcall(self.diskMigration)
+    if not ok then return false, 0, 0 end
+    return busy == true, tonumber(done) or 0, tonumber(total) or 0
+end
+
+---@return boolean
+function Manager:ActionsBlocked()
+    local busy = self:_diskMigrationState()
+    return busy
+end
+
+-- Nil when the copy is idle. The manager shows this line and a disabled
+-- slider of finished jobs over jobs queued.
+---@return string|nil message
+---@return integer|nil done
+---@return integer|nil total
+function Manager:DiskMigrationNotice()
+    local busy, done, total = self:_diskMigrationState()
+    if not busy then return nil end
+    return DISK_MIGRATION_MESSAGE, done, total
 end
 
 --- Pure logic: scopes ---------------------------------------------------------------------
 
 function Manager:ToggleMoveMode()
+    if self:ActionsBlocked() then return end
     self.moveMode = not self.moveMode
     self:ClearSelection()
 end
@@ -147,6 +181,7 @@ end
 
 ---@param key string
 function Manager:SetActiveScope(key)
+    if self:ActionsBlocked() then return end
     self.moveMode = false
     self.activeScope = key
     self:ClearSelection()
@@ -207,6 +242,7 @@ end
 ---@param scopeKey string
 ---@param id integer
 function Manager:ToggleExpand(scopeKey, id)
+    if self:ActionsBlocked() then return end
     local perScope = self.expanded[scopeKey]
     if perScope == nil then
         perScope = {}
@@ -272,6 +308,7 @@ end
 ---@param scopeKey string
 ---@param row Watchdog.ManagerRow
 function Manager:_activateRow(scopeKey, row)
+    if self:ActionsBlocked() then return end
     if row.kind == "group" then
         self:ToggleExpand(scopeKey, row.id)
     elseif row.kind == "alert" then
@@ -288,6 +325,7 @@ end
 
 ---@param id integer
 function Manager:ToggleEnabled(id)
+    if self:ActionsBlocked() then return end
     local scopeKey = self:ActiveScopeKey()
     if scopeKey == nil or self.onToggleEnabled == nil then return end
     pcall(self.onToggleEnabled, scopeKey, id)
@@ -298,6 +336,7 @@ end
 ---@param name string
 ---@return boolean
 function Manager:Rename(id, name)
+    if self:ActionsBlocked() then return false end
     local scopeKey = self:ActiveScopeKey()
     name = Text.StripTags(name)
     if scopeKey == nil or self.onRename == nil or name == "" then return false end
@@ -310,6 +349,7 @@ end
 -- Committed delete; confirm UI is the caller's job.
 ---@param id integer
 function Manager:Delete(id)
+    if self:ActionsBlocked() then return end
     local scopeKey = self:ActiveScopeKey()
     if scopeKey == nil or self.onDelete == nil then return end
     pcall(self.onDelete, scopeKey, id)
@@ -349,6 +389,7 @@ end
 ---@param id integer
 ---@param delta integer
 function Manager:ReorderSibling(id, delta)
+    if self:ActionsBlocked() then return end
     local scopeKey = self:ActiveScopeKey()
     if scopeKey == nil or self.onReorderSibling == nil then return end
     pcall(self.onReorderSibling, scopeKey, id, delta)
@@ -357,6 +398,7 @@ end
 
 ---@param id integer
 function Manager:Lift(id)
+    if self:ActionsBlocked() then return end
     local scopeKey = self:ActiveScopeKey()
     if scopeKey == nil or self.onLift == nil then return end
     pcall(self.onLift, scopeKey, id)
@@ -365,6 +407,7 @@ end
 
 ---@return integer|nil
 function Manager:CreateAlert()
+    if self:ActionsBlocked() then return nil end
     local scopeKey = self:ActiveScopeKey()
     if scopeKey == nil or self.onCreateAlert == nil then return nil end
     local ok, id = pcall(self.onCreateAlert, scopeKey)
@@ -375,6 +418,7 @@ end
 
 ---@return integer|nil
 function Manager:CreateGroup()
+    if self:ActionsBlocked() then return nil end
     local scopeKey = self:ActiveScopeKey()
     if scopeKey == nil or self.onCreateGroup == nil then return nil end
     local ok, id = pcall(self.onCreateGroup, scopeKey)
@@ -455,6 +499,7 @@ end
 ---@param id integer
 ---@param shift boolean|nil
 function Manager:ToggleSelection(id, shift)
+    if self:ActionsBlocked() then return end
     self.moveMode = false
     if shift and self.lastSelectId ~= nil then
         local rows = self:VisibleRows()
@@ -486,6 +531,7 @@ end
 
 ---@param ids integer[]|nil
 function Manager:BulkDelete(ids)
+    if self:ActionsBlocked() then return end
     local scopeKey = self:ActiveScopeKey()
     if scopeKey == nil or self.onBulkDelete == nil then return end
     ids = ids or self:SelectedIds()
@@ -498,6 +544,7 @@ end
 ---@param ids integer[]|nil
 ---@return integer|nil
 function Manager:BulkNewGroup(ids)
+    if self:ActionsBlocked() then return nil end
     local scopeKey = self:ActiveScopeKey()
     if scopeKey == nil or self.onBulkNewGroup == nil then return nil end
     ids = ids or self:SelectedIds()
@@ -515,6 +562,7 @@ end
 ---@param destScopeKey string
 ---@param ids integer[]|nil
 function Manager:BulkMove(destScopeKey, ids)
+    if self:ActionsBlocked() then return end
     local scopeKey = self:ActiveScopeKey()
     if scopeKey == nil or self.onBulkMove == nil then return end
     ids = ids or self:SelectedIds()
@@ -526,6 +574,7 @@ end
 
 ---@param ids integer[]|nil
 function Manager:BulkExport(ids)
+    if self:ActionsBlocked() then return end
     ids = ids or self:SelectedIds()
     if #ids == 0 then return end
     -- Keep selection across export.
@@ -533,11 +582,13 @@ function Manager:BulkExport(ids)
 end
 
 function Manager:ExportScope()
+    if self:ActionsBlocked() then return end
     self:_runExport(nil)
 end
 
 ---@param id integer
 function Manager:ExportRow(id)
+    if self:ActionsBlocked() then return end
     if type(id) ~= "number" then return end
     self:_runExport({ id })
 end
@@ -572,6 +623,7 @@ function Manager:_runExport(ids)
 end
 
 function Manager:OpenImport()
+    if self:ActionsBlocked() then return end
     local parent = self:_dialogParent()
     if parent == nil then return end
     local scopeKey = self:ActiveScopeKey()
@@ -639,7 +691,10 @@ function Manager:_signature()
         tostring(self.expandVersion),
         tostring(self.mutateVersion),
         tostring(self.selectVersion),
+        tostring(self:ActionsBlocked()),
     }
+    local _, done, total = self:_diskMigrationState()
+    parts[#parts + 1] = tostring(done) .. "/" .. tostring(total)
     for _, scope in ipairs(self:ScopeList()) do
         local entries = (scope.doc or {}).entries or {}
         parts[#parts + 1] = scope.key .. ":" .. (scope.label or "") .. ":" .. tostring(#entries)
@@ -1063,10 +1118,70 @@ function Manager:IsMounted()
     return self.tabs ~= nil
 end
 
+function Manager:_destroyMigrationStrip()
+    local label = self.migrationLabel
+    local slider = self.migrationSlider
+    self.migrationLabel = nil
+    self.migrationSlider = nil
+    if label ~= nil then pcall(function() label:Destroy() end) end
+    if slider ~= nil then
+        local root = slider.root or slider
+        pcall(function() root:Destroy() end)
+    end
+end
+
 function Manager:_clearChildren()
     self:_destroyToolbar()
     self:_destroyBulkBar()
+    self:_destroyMigrationStrip()
     self:_destroyTree()
+end
+
+local function migrationPercent(done, total)
+    if total <= 0 then return 0 end
+    return math.floor(done / total * 100 + 0.5)
+end
+
+local function migrationProgressLabel(done, total)
+    return string.format("%d of %d", done, total)
+end
+
+function Manager:_mountMigrationStrip()
+    local message, done, total = self:DiskMigrationNotice()
+    if message == nil or self.layoutHost == nil then return end
+    local y = Theme.MANAGER_TAB_BASELINE + 8 + Theme.MANAGER_TOOLBAR_H + 4
+    pcall(function()
+        self.migrationLabel = self.layoutHost:AddText({
+            text = message .. " " .. migrationProgressLabel(done, total),
+            maxLines = 1,
+        })
+        if self.migrationLabel ~= nil then
+            self.migrationLabel:SetPos(Theme.MANAGER_PAGE_PAD, y)
+        end
+    end)
+    pcall(function()
+        self.migrationSlider = self.layoutHost:AddSlider({
+            min = 0,
+            max = 100,
+            value = migrationPercent(done, total),
+            step = 1,
+            disabled = true,
+        })
+        if self.migrationSlider ~= nil and self.migrationSlider.SetPos ~= nil then
+            self.migrationSlider:SetPos(Theme.MANAGER_PAGE_PAD, y + 16)
+        end
+    end)
+end
+
+function Manager:RefreshDiskMigrationProgress()
+    local message, done, total = self:DiskMigrationNotice()
+    if message == nil then return end
+    if self.migrationLabel ~= nil then
+        self.migrationLabel.content = message .. " " .. migrationProgressLabel(done, total)
+    end
+    if self.migrationSlider ~= nil and self.migrationSlider.SetValue ~= nil then
+        self.migrationSlider:SetValue(migrationPercent(done, total), false)
+    end
 end
 
 ---@param rowW number
@@ -1166,6 +1281,7 @@ end
 
 ---@param id integer
 function Manager:_openRename(id)
+    if self:ActionsBlocked() then return end
     local entry = self:_entryById(id)
     if entry == nil then return end
     local parent = self:_dialogParent()
@@ -1321,6 +1437,9 @@ function Manager:_mountToolbar()
             button = self.layoutHost:AddSimpleButton(text, action, options)
         end
         if spriteID then addButtonIcon(button, spriteID) end
+        if self:ActionsBlocked() and button ~= nil and button.SetDisabled ~= nil then
+            pcall(function() button:SetDisabled(true) end)
+        end
         self.toolbarButtons[#self.toolbarButtons + 1] = button
         return button
     end
@@ -1423,8 +1542,12 @@ function Manager:_rebuild()
     self.window.w, self.window.h = w, h
 
     self:_mountToolbar()
+    self:_mountMigrationStrip()
 
     local treeTop = Theme.ManagerTreeTop()
+    if self:ActionsBlocked() then
+        treeTop = treeTop + Theme.MANAGER_MIGRATION_H
+    end
     self.treeTop = treeTop
 
     -- SimpleView owns scrolling. Native ComponentCollection.scrollable is read-only;
@@ -1614,6 +1737,7 @@ function Manager:Update()
         self:_rebuild()
     end
     self:_syncTrackingHint()
+    self:RefreshDiskMigrationProgress()
 end
 
 --- Client view: visibility / lifecycle ----------------------------------------------------
@@ -1637,6 +1761,8 @@ function Manager:SetVisible(v)
     end
     setChildVisible(self.treePanel, self.visible)
     setChildVisible(self.headerPanel, self.visible)
+    setChildVisible(self.migrationLabel, self.visible)
+    setChildVisible(componentRoot(self.migrationSlider), self.visible)
     syncTreeViewVisibility(self.treeView, self.visible)
     -- Dialogs live under the mux root - dismiss the stack when Manager tucks away.
     if not self.visible then
@@ -1678,6 +1804,8 @@ function Manager:Unmount()
     self.tabsScopeSig = nil
     self.trackingHint = nil
     self.trackingHintParent = nil
+    self.migrationLabel = nil
+    self.migrationSlider = nil
     self.contentParent = nil
     self.layoutHost = nil
 end

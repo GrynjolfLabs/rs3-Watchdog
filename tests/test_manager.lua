@@ -885,3 +885,85 @@ function TestManager:testOnShellHideHidesRowAndToolbarTooltips()
     luaunit.assertEquals(hides, { "row", "toolbar" })
     luaunit.assertFalse(mgr.rowSpriteButtons[1].hovered)
 end
+
+--- Disk migration: the window can open. Every other action is blocked. ----------
+
+local function migratingManager(self, extras)
+    local state = { busy = true, done = 0, total = 1 }
+    extras = extras or {}
+    extras.diskMigration = function()
+        return state.busy, state.done, state.total
+    end
+    local doc = bucket({ alert(7, "Horn", true) })
+    local mgr, opened = self:makeManager({
+        { key = "global", label = "Global", doc = doc },
+        { key = "player_alice", label = "Alice", doc = bucket({}) },
+    }, extras)
+    return mgr, opened, state
+end
+
+function TestManager:testManagerCanOpenWhileDiskMigrationIsRunning()
+    local mgr = migratingManager(self)
+    mgr:SetVisible(true)
+    luaunit.assertTrue(mgr:IsVisible())
+    luaunit.assertTrue(mgr:ActionsBlocked())
+end
+
+function TestManager:testDiskMigrationBlocksManagerActions()
+    local toggled, renamed, deleted, created, imported = {}, {}, {}, {}, {}
+    local mgr, opened = migratingManager(self, {
+        onToggleEnabled = function(scopeKey, id) toggled[#toggled + 1] = { scopeKey, id } end,
+        onRename = function(scopeKey, id, name) renamed[#renamed + 1] = { scopeKey, id, name } end,
+        onDelete = function(scopeKey, id) deleted[#deleted + 1] = { scopeKey, id } end,
+        onCreateAlert = function(scopeKey) created[#created + 1] = scopeKey; return 8 end,
+        onImportJson = function() imported[#imported + 1] = true; return true, {} end,
+        onExportEntries = function() return true, "{}", 1 end,
+        onReorderSibling = function() end,
+        onLift = function() end,
+        onBulkDelete = function() end,
+    })
+
+    mgr:SetActiveScope("player_alice")
+    luaunit.assertEquals(mgr:ActiveScopeKey(), "global")
+    mgr:_activateRow("global", mgr:VisibleRows()[1])
+    luaunit.assertEquals(opened, {})
+    mgr:ToggleEnabled(7)
+    luaunit.assertEquals(toggled, {})
+    luaunit.assertFalse(mgr:Rename(7, "Horn2"))
+    luaunit.assertEquals(renamed, {})
+    mgr:Delete(7)
+    luaunit.assertEquals(deleted, {})
+    luaunit.assertNil(mgr:CreateAlert())
+    luaunit.assertEquals(created, {})
+    mgr:OpenImport()
+    luaunit.assertEquals(imported, {})
+    mgr:ExportScope()
+    mgr:ReorderSibling(7, 1)
+    mgr:Lift(7)
+    mgr:ToggleSelection(7, false)
+    mgr:BulkDelete({ 7 })
+end
+
+function TestManager:testDiskMigrationShowsTheMoveMessageAndJobProgress()
+    local mgr, _, state = migratingManager(self)
+    local message, done, total = mgr:DiskMigrationNotice()
+    luaunit.assertStrContains(message, "moved")
+    luaunit.assertEquals({ done, total }, { 0, 1 })
+
+    state.done = 1
+    message, done, total = mgr:DiskMigrationNotice()
+    luaunit.assertEquals({ done, total }, { 1, 1 })
+end
+
+function TestManager:testManagerUnblocksAfterDiskMigrationFinishes()
+    local calls = {}
+    local mgr, _, state = migratingManager(self, {
+        onToggleEnabled = function(scopeKey, id) calls[#calls + 1] = { scopeKey, id } end,
+    })
+    luaunit.assertTrue(mgr:ActionsBlocked())
+    state.busy = false
+    luaunit.assertFalse(mgr:ActionsBlocked())
+    luaunit.assertNil(mgr:DiskMigrationNotice())
+    mgr:ToggleEnabled(7)
+    luaunit.assertEquals(calls, { { "global", 7 } })
+end

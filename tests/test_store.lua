@@ -2828,4 +2828,388 @@ function TestStore:testPumpWritesAQueuedBulkDeleteOntoDisk()
     luaunit.assertTrue(pumps >= 2)
 end
 
+--- Queued disk migration of global (#202). Budget on: startup lists and
+-- enqueues. Decode ticks write nothing. Write ticks commit at most two keys.
+
+local function pumpDiskMigration(limit)
+    local pumps = 0
+    while Store.DiskMigrationBusy() and pumps < (limit or 16) do
+        Store.PumpWrites()
+        pumps = pumps + 1
+    end
+    return pumps
+end
+
+-- With the budget on, listing a legacy global library enqueues the copy.
+-- The plugin script does not write the split keys.
+function TestStore:testQueuedStartupEnqueuesGlobalMigrationWithoutWritingKeys()
+    local doc = Store.Empty()
+    local id = seedAlert(self, doc, "Horn", true)
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    Store.EnableWriteBudget()
+    local commits = countCommits()
+
+    local failures = Store.MigrateListed()
+
+    luaunit.assertEquals(failures, {})
+    luaunit.assertEquals(commits.writes, 0)
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("scope_global_alert_" .. id))
+    luaunit.assertTrue(Store.DiskMigrationBusy())
+end
+
+-- The first pump after enqueue decodes the legacy document. That tick
+-- writes nothing, so decode and SetString do not share the second.
+function TestStore:testADecodeTickWritesNothing()
+    local doc = Store.Empty()
+    local id = seedAlert(self, doc, "Horn", true)
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    local commits = countCommits()
+
+    Store.PumpWrites()
+
+    luaunit.assertEquals(commits.writes, 0)
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("scope_global_alert_" .. id))
+    luaunit.assertTrue(Store.DiskMigrationBusy())
+end
+
+-- After the decode tick, each write pump commits at most two keys.
+-- Disk matches once the copy is idle, and the legacy bytes stay.
+function TestStore:testAWriteTickCommitsAtMostTwoKeys()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", true),
+        seedAlert(self, doc, "gamma", true),
+    }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    Store.PumpWrites()
+    local commits = countCommits()
+
+    local pumps = 0
+    while Store.DiskMigrationBusy() and pumps < 8 do
+        local at = commits.writes
+        Store.PumpWrites()
+        if commits.writes > at then
+            luaunit.assertTrue((commits.writes - at) <= Store.WRITES_PER_TICK)
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+    luaunit.assertTrue(pumps >= 2)
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+    for _, id in ipairs(ids) do
+        luaunit.assertNotNil(PersistentDB:GetString("scope_global_alert_" .. id))
+    end
+    local loaded = Store.LoadScope("global")
+    luaunit.assertEquals(#loaded.entries, 3)
+    luaunit.assertEquals(loaded.entries[1].name, "alpha")
+    luaunit.assertEquals(loaded.entries[3].name, "gamma")
+end
+
+-- The scope key lands only after every alert key. A load never lists an
+-- alert whose graph was not written.
+function TestStore:testQueuedCopyWritesAlertKeysBeforeScopeGlobal()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", true),
+        seedAlert(self, doc, "gamma", true),
+    }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    Store.PumpWrites()
+
+    local sawScope = false
+    local pumps = 0
+    while Store.DiskMigrationBusy() and pumps < 8 do
+        Store.PumpWrites()
+        if PersistentDB:GetString("scope_global") ~= nil then
+            sawScope = true
+            for _, id in ipairs(ids) do
+                luaunit.assertNotNil(PersistentDB:GetString("scope_global_alert_" .. id))
+            end
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertTrue(sawScope)
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+end
+
+-- The copy stores each saved graph and Layout as they sit. Deserialize
+-- waits for the load queue.
+function TestStore:testQueuedCopyDoesNotDeserialize()
+    local doc = Store.Empty()
+    local id = seedAlert(self, doc, "Horn", true)
+    local graph = Store.FindById(doc, id).graph
+    graph.nodes[1].controls = { keep = "as-saved" }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+
+    local deserialized = 0
+    local inner = LibNodeGraph.Deserialize
+    LibNodeGraph.Deserialize = function(...)
+        deserialized = deserialized + 1
+        return inner(...)
+    end
+    pumpDiskMigration()
+    LibNodeGraph.Deserialize = inner
+
+    luaunit.assertEquals(deserialized, 0)
+    local alert = decodeToken(PersistentDB:GetString("scope_global_alert_" .. id))
+    luaunit.assertEquals(alert.graph.nodes[1].controls.keep, "as-saved")
+    luaunit.assertEquals(alert.layout, {})
+end
+
+-- The infobox anchor is copied off the legacy global document before
+-- scope_global is written.
+function TestStore:testQueuedCopyMovesTheInfoboxAnchorBeforeScopeGlobal()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    doc.infoboxAnchor = { x = 3, y = 4 }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+
+    local pumps = 0
+    while Store.DiskMigrationBusy() and pumps < 8 do
+        Store.PumpWrites()
+        if PersistentDB:GetString("scope_global") ~= nil then
+            local x, y = Store.LoadInfoBoxAnchor()
+            luaunit.assertEquals({ x, y }, { 3, 4 })
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertNil(decodeToken(PersistentDB:GetString("scope_global")).infoboxAnchor)
+    local x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 3, 4 })
+end
+
+function TestStore:testQueuedCopyDoesNotOverwriteAnInfoboxAnchorAlreadyStored()
+    luaunit.assertTrue(Store.SaveInfoBoxAnchor(1, 2))
+    local kept = PersistentDB:GetString("watchdog_infobox_anchor")
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    doc.infoboxAnchor = { x = 9, y = 9 }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    pumpDiskMigration()
+
+    luaunit.assertEquals(PersistentDB:GetString("watchdog_infobox_anchor"), kept)
+    local x, y = Store.LoadInfoBoxAnchor()
+    luaunit.assertEquals({ x, y }, { 1, 2 })
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+end
+
+function TestStore:testAFailedQueuedInfoboxCopyLeavesScopeGlobalAbsent()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    doc.infoboxAnchor = { x = 3, y = 4 }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        if key == "watchdog_infobox_anchor" then return false end
+        return inner(self, key, value)
+    end
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    pumpDiskMigration()
+
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNil(PersistentDB:GetString("watchdog_infobox_anchor"))
+    local failures = Store.TakeDiskMigrationFailures()
+    luaunit.assertEquals(#failures, 1)
+    luaunit.assertEquals(failures[1].identity, "global")
+    luaunit.assertEquals(failures[1].reason, "failed")
+end
+
+-- No alert graph is restored until the copy has finished. After success,
+-- global graphs restore two per tick as today.
+function TestStore:testLoadQueueStaysIdleUntilTheCopyFinishes()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", true),
+        seedAlert(self, doc, "gamma", true),
+    }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    WatchdogMigrations.Bind(self.registry)
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    local loaded = Store.ReadScopeTree("global")
+    local got = {}
+    Store.QueueAlertLoads("global", loaded, function(alert)
+        got[#got + 1] = alert.id
+    end)
+
+    luaunit.assertEquals(Store.PumpAlertLoads(Store.LOADS_PER_TICK), 0)
+    luaunit.assertEquals(got, {})
+
+    pumpDiskMigration()
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+    luaunit.assertEquals(got, {})
+
+    loaded = Store.ReadScopeTree("global")
+    Store.CancelAlertLoads()
+    Store.QueueAlertLoads("global", loaded, function(alert)
+        got[#got + 1] = alert.id
+    end)
+    luaunit.assertEquals(Store.PumpAlertLoads(Store.LOADS_PER_TICK), 2)
+    luaunit.assertEquals(got, { ids[1], ids[2] })
+    luaunit.assertEquals(Store.PumpAlertLoads(Store.LOADS_PER_TICK), 1)
+    luaunit.assertEquals(got, { ids[1], ids[2], ids[3] })
+end
+
+function TestStore:testLoadQueueStartsAfterAFailedCopy()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    function PersistentDB:SetString()
+        return false
+    end
+    WatchdogMigrations.Bind(self.registry)
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    pumpDiskMigration()
+
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    local loaded, unread = Store.ReadScopeTree("global")
+    luaunit.assertEquals(unread, { "Horn" })
+    luaunit.assertNil(loaded.entries[1].graph)
+end
+
+function TestStore:testAQueuedSizeRefusalLeavesScopeGlobalAbsent()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    seedAlert(self, doc, "Essay", true)
+    doc.entries[2].graph.nodes[1].controls = { text = incompressible(200000) }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    pumpDiskMigration()
+
+    local failures = Store.TakeDiskMigrationFailures()
+    luaunit.assertEquals(#failures, 1)
+    luaunit.assertEquals(failures[1].identity, "global")
+    luaunit.assertEquals(failures[1].reason, "size")
+    luaunit.assertEquals(failures[1].name, "Essay")
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+end
+
+function TestStore:testAQueuedFalseSetStringLeavesScopeGlobalAbsent()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    function PersistentDB:SetString()
+        return false
+    end
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    pumpDiskMigration()
+
+    local failures = Store.TakeDiskMigrationFailures()
+    luaunit.assertEquals(#failures, 1)
+    luaunit.assertEquals(failures[1].identity, "global")
+    luaunit.assertEquals(failures[1].reason, "failed")
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+end
+
+function TestStore:testAQueuedDecodeTimeoutLeavesScopeGlobalAbsent()
+    local doc = Store.Empty()
+    seedAlert(self, doc, "Horn", true)
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    local inner = LibNodeGraph.Json.Default.decode
+    LibNodeGraph.Json.Default.decode = function()
+        error("Maximum function execution time of 1000 ms exceeded")
+    end
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    Store.PumpWrites()
+    LibNodeGraph.Json.Default.decode = inner
+
+    local failures = Store.TakeDiskMigrationFailures()
+    luaunit.assertEquals(#failures, 1)
+    luaunit.assertEquals(failures[1].identity, "global")
+    luaunit.assertEquals(failures[1].reason, "failed")
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+end
+
+-- Shutdown drains what it can. A short leftover copy still lands.
+function TestStore:testFlushWritesDrainsAQueuedGlobalCopy()
+    local doc = Store.Empty()
+    local id = seedAlert(self, doc, "Horn", true)
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+
+    Store.FlushWrites()
+
+    luaunit.assertFalse(Store.DiskMigrationBusy())
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global_alert_" .. id))
+end
+
+-- A crash mid-copy leaves scope_global absent. The next startup retries
+-- from the legacy document and overwrites the alert keys already written.
+function TestStore:testAnUnfinishedCopyRetriesOnTheNextStartup()
+    local doc = Store.Empty()
+    local ids = {
+        seedAlert(self, doc, "alpha", true),
+        seedAlert(self, doc, "beta", true),
+        seedAlert(self, doc, "gamma", true),
+    }
+    luaunit.assertTrue(Store.SaveTo("global", doc))
+    local legacy = PersistentDB:GetString("global")
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    Store.PumpWrites()
+    Store.PumpWrites()
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+
+    Store.ResetWriteQueue()
+    Store.EnableWriteBudget()
+    Store.MigrateListed()
+    luaunit.assertTrue(Store.DiskMigrationBusy())
+    luaunit.assertNil(PersistentDB:GetString("scope_global"))
+    pumpDiskMigration()
+
+    luaunit.assertEquals(PersistentDB:GetString("global"), legacy)
+    luaunit.assertNotNil(PersistentDB:GetString("scope_global"))
+    for _, id in ipairs(ids) do
+        luaunit.assertNotNil(PersistentDB:GetString("scope_global_alert_" .. id))
+    end
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
+end
+
 return TestStore
