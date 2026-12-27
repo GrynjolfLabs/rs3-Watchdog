@@ -1058,6 +1058,7 @@ end
 
 -- The tree changed and no graph did. Same split: the scope key alone. A scope
 -- still on the legacy document stores every alert first, then the tree.
+-- While a batch owns the disk, queue the tree behind the alert keys it names.
 ---@param identity string
 ---@param doc Watchdog.Bucket
 ---@return boolean
@@ -1066,6 +1067,14 @@ end
 function Store.SaveTree(identity, doc)
     if Store.ScopeStorage(identity) ~= "split" then
         return Store.PersistScope(identity, doc)
+    end
+    if Store.WriteBusy() then
+        local ok, reason = Store.CommitWrites({
+            alerts = {},
+            scopes = { { key = identity, doc = doc } },
+            deletes = {},
+        })
+        return ok == true, reason
     end
     return Store.SaveScope(identity, doc)
 end

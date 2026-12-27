@@ -200,20 +200,6 @@ function ScopeEdits:Flush()
     self.store.FlushWrites()
 end
 
--- The open alert changed while a batch owns the disk. The step reads the
--- entry when it runs, so an edit that lands before that step is the one saved.
----@param key string
----@param alertId integer
-function ScopeEdits:_enqueueAlertRewrite(key, alertId)
-    self.store.EnqueueAlertWrite(key, alertId, function()
-        local doc = self:_bucket(key)
-        if doc == nil then return true end
-        local pending = self.store.FindById(doc, alertId)
-        if pending == nil or pending.kind ~= "alert" then return true end
-        return self.store.SaveAlert(key, pending)
-    end)
-end
-
 -- A scope already on the new keys writes each changed alert, then the tree.
 -- A scope still on the legacy document writes every alert, then the tree, and
 -- does not write the legacy key. An unreadable scope is the caller's job to
@@ -569,9 +555,7 @@ function ScopeEdits:Autosave(scopeKey, alertId, graph, layout)
         return leave()
     end
     if self:DiskBusy() then
-        -- A batch already owns the disk. The queued step reads the entry
-        -- when it runs, so this edit is what gets stored.
-        self:_enqueueAlertRewrite(key, alertId)
+        -- Wait. The graph is already on the Entry; the next idle autosave writes it.
         return leave()
     end
     local entry = self.store.FindById(doc, alertId)
