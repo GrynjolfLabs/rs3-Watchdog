@@ -10,7 +10,7 @@ Depends on [LibNodeGraph](https://github.com/adamk33n3r/rs3-LibNodeGraph), [LibN
 
 ### Accessing the Manager
 
-- Hotkey: Press F8 to open the Watchdog manager. You can unbind or change this shortcut on the Settings page.
+- Hotkey: Press F8 to open the Watchdog manager. You can change this shortcut on the Settings page, or clear it with the Clear button beside the field.
 - Content Panel: Click the Toggle button on the Watchdog content panel to open the manager.
 
 ### Creating & Editing Alerts

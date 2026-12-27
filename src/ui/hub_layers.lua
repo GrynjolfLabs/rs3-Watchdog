@@ -1,8 +1,8 @@
 -- Plugin Hub surfaces.
--- SettingsLayerReady fills a prettyui SimpleView: the manager key, the overlay
--- lock, what a restricted area changes, and whether chat and tracking
--- permission are granted. Rows stack in that flow, so removing one reflows
--- the rest. No per-alert settings.
+-- SettingsLayerReady fills a prettyui SimpleView: the manager key, a Clear
+-- button on that same row, the overlay lock, what a restricted area changes,
+-- and whether chat and tracking permission are granted. Rows stack in that
+-- flow, so removing one reflows the rest. No per-alert settings.
 -- ContentLayerReady registers Toggle, which opens the manager, Reset All
 -- Popups, which clears one-shot notices, and Reset Positions, which puts the
 -- infobox and toasts back at their defaults. While RestrictedAreas reports
@@ -44,6 +44,7 @@ local HubLayers = {}
 local settingsRoot = nil
 local settingsParent = nil
 local keybindField = nil
+local clearButton = nil
 local lockBox = nil
 local shellKeys = nil
 local positionsLocked = false
@@ -156,10 +157,30 @@ local function releaseSettingsWidgets()
         pcall(function() keybindField:Destroy() end)
     end
     keybindField = nil
+    if clearButton ~= nil and clearButton.Destroy ~= nil then
+        pcall(function() clearButton:Destroy() end)
+    end
+    clearButton = nil
     if lockBox ~= nil and lockBox.Destroy ~= nil then
         pcall(function() lockBox:Destroy() end)
     end
     lockBox = nil
+end
+
+local CLEAR_LABEL = "Clear"
+-- PrettyUI SimpleView uses this gap between inline controls unless layout overrides it.
+local SETTINGS_COLUMN_GAP = 8
+
+local function clearButtonWidth()
+    return prettyui.SimpleButton.getSize(CLEAR_LABEL)
+end
+
+local function clearManagerKey()
+    if keybindField ~= nil then
+        keybindField:SetValue({}, true)
+        return
+    end
+    HubLayers.SetShellKeys({})
 end
 
 local function granted(permission)
@@ -307,8 +328,13 @@ local function fillSettings(parent)
 
     view:AddText("Manager key")
     local defaultKeys = defaultShellKeys()
+    local clearW = clearButtonWidth()
+    -- Leave the Clear button its measured width on the same row. A fill-width
+    -- keybind would take the whole row and push Clear onto the next one.
     local keyOptions = {
         value = HubLayers.ShellKeys(),
+        width = -(INSET_X * 2 + clearW + SETTINGS_COLUMN_GAP),
+        widthAnchor = 1,
         onChange = function(_, value)
             HubLayers.SetShellKeys(value)
         end,
@@ -320,6 +346,10 @@ local function fillSettings(parent)
         return view:AddKeybindField(keyOptions)
     end)
     if ok then keybindField = field end
+    local clearOk, button = pcall(function()
+        return view:AddSimpleButton(CLEAR_LABEL, clearManagerKey, { inline = true })
+    end)
+    if clearOk then clearButton = button end
 
     local lockOk, box = pcall(function()
         return view:AddCheckboxButton({
@@ -449,6 +479,7 @@ function HubLayers.Unbind()
         pcall(function() keybindField:CancelListening() end)
     end
     keybindField = nil
+    clearButton = nil
     lockBox = nil
     contentParent = nil
     unsubscribeRestricted()

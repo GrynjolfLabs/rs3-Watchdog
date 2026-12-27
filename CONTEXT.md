@@ -31,7 +31,7 @@ The name a plugin is declared under in a dependency map — the same string the 
 _Avoid_: Folder, mod id, plugin name (those can differ from this)
 
 **Settings layer**:
-The Plugin Hub manage-tab page for this plugin. Watchdog's page holds the manager key, a lock for the infobox and toasts, a note titled Restricted areas that reads "While you are in a restricted area, Watchdog will not trigger NPC spawns, Game Message, or Location triggers.", and whether the chat and tracking permissions are granted. It holds no per-alert settings. The lock keeps the infobox and toasts from being dragged, and clicks on them reach the game. The player-facing name for the window is manager.
+The Plugin Hub manage-tab page for this plugin. Watchdog's page holds the manager key, a Clear button to the right of that field, a lock for the infobox and toasts, a note titled Restricted areas that reads "While you are in a restricted area, Watchdog will not trigger NPC spawns, Game Message, or Location triggers.", and whether the chat and tracking permissions are granted. It holds no per-alert settings. The lock keeps the infobox and toasts from being dragged, and clicks on them reach the game. The player-facing name for the window is manager.
 _Avoid_: Options menu, config screen, the Alert Manager
 
 **Content layer**:
@@ -39,7 +39,7 @@ The in-game panel for this plugin. The player places it, including beside the in
 _Avoid_: Settings layer (the manage-tab page)
 
 **Manager**:
-The window the player opens to work with alerts. The settings page calls the key that opens it the manager key. That key and the content-layer Toggle both open it. The key defaults to F8. Clearing it on the settings page leaves that key free, and the Toggle button still opens the manager. While an Object Marker capture is armed, the gesture cancels the capture and leaves the manager where it is.
+The window the player opens to work with alerts. The settings page calls the key that opens it the manager key. That key and the content-layer Toggle both open it. The key defaults to F8. The Clear button on the settings page leaves that key free, and the Toggle button still opens the manager. While an Object Marker capture is armed, the gesture cancels the capture and leaves the manager where it is.
 _Avoid_: shell, Open, launch
 
 ## Packs

@@ -404,13 +404,39 @@ function TestContentLayer:testSettingsLayerDoesNotShowRestricted()
                 end
                 function view:AddKeybindField(options)
                     test.keybindOptions = options
-                    return { Destroy = function() end, CancelListening = function() end }
+                    local field = {
+                        value = options.value,
+                        Destroy = function() end,
+                        CancelListening = function() end,
+                    }
+                    function field:SetValue(value, notify)
+                        self.value = value
+                        if notify == true and options.onChange ~= nil then
+                            options.onChange(self, value)
+                        end
+                    end
+                    test.keybindField = field
+                    return field
+                end
+                function view:AddSimpleButton(label, action, options)
+                    test.clearButton = {
+                        label = label,
+                        action = action,
+                        options = options,
+                        Destroy = function() end,
+                    }
+                    return test.clearButton
                 end
                 function view:AddCheckboxButton(choices)
                     test.checkboxChoices = choices
                     return { Destroy = function() end }
                 end
                 return view
+            end,
+        },
+        SimpleButton = {
+            getSize = function()
+                return 56, 24
             end,
         },
     }
@@ -439,8 +465,82 @@ function TestContentLayer:testSettingsLayerDoesNotShowRestricted()
     })
     luaunit.assertEquals(self.keybindOptions.value, { 66 })
     luaunit.assertEquals(self.keybindOptions.defaultValue, { 66 })
+    luaunit.assertEquals(self.keybindOptions.widthAnchor, 1)
+    luaunit.assertEquals(self.clearButton.label, "Clear")
+    luaunit.assertTrue(self.clearButton.options.inline)
     luaunit.assertEquals(self.checkboxChoices[1].text, "Lock infobox and toasts")
     luaunit.assertFalse(self.checkboxChoices[1].selected)
+end
+
+function TestContentLayer:testClearButtonUnbindsTheManagerKey()
+    _G.PluginPermissions = { chatAccess = "chatAccess", trackingAccess = "trackingAccess" }
+    _G.Plugin = {
+        HasPermission = function()
+            return true
+        end,
+    }
+    _G.GameKey = { F8 = 66 }
+    local store = {}
+    _G.PersistentDB = {
+        GetString = function(_, key) return store[key] end,
+        SetString = function(_, key, value)
+            store[key] = value
+            return true
+        end,
+    }
+    _G.LibNodeGraph = { Json = require("json") }
+    local test = self
+    _G.prettyui = {
+        SimpleView = {
+            new = function()
+                local view = { Destroy = function() end }
+                function view:AddText() end
+                function view:AddTitle() end
+                function view:AddKeybindField(options)
+                    local field = {
+                        value = options.value,
+                        Destroy = function() end,
+                        CancelListening = function() end,
+                    }
+                    function field:SetValue(value, notify)
+                        self.value = value
+                        if notify == true and options.onChange ~= nil then
+                            options.onChange(self, value)
+                        end
+                    end
+                    test.keybindField = field
+                    return field
+                end
+                function view:AddSimpleButton(label, action, options)
+                    test.clearButton = {
+                        label = label,
+                        action = action,
+                        options = options,
+                        Destroy = function() end,
+                    }
+                    return test.clearButton
+                end
+                function view:AddCheckboxButton()
+                    return { Destroy = function() end }
+                end
+                return view
+            end,
+        },
+        SimpleButton = {
+            getSize = function()
+                return 56, 24
+            end,
+        },
+    }
+    HubLayers.LoadPrefs(true)
+    self:installAreas(true)
+    self.onSettings({ component = { children = {} } })
+    luaunit.assertEquals(HubLayers.ShellKeys(), { 66 })
+    self.clearButton.action()
+    luaunit.assertEquals(self.keybindField.value, {})
+    luaunit.assertEquals(HubLayers.ShellKeys(), {})
+    HubLayers.LoadPrefs(true)
+    luaunit.assertEquals(HubLayers.ShellKeys(), {})
 end
 
 function TestContentLayer:testEmptyShellKeyStaysEmpty()
