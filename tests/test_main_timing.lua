@@ -3,6 +3,7 @@ local newFakeEventSource = require("fake_event_source")
 
 local Popup = require("src/nodes/actions/popup")
 local Toast = require("src/toast")
+local Store = require("src/store")
 
 local globals = { "LibNodeGraph", "LibNodeGraphStd", "Event", "Plugin", "PluginPermissions",
     "prettyui", "id", "config", "PersistentDB", "Player", "Mouse", "LibPluginMenu",
@@ -53,6 +54,7 @@ end
 function TestMainTiming:tearDown()
     require("src/watchdog_migrations").Bind(nil)
     if Watchdog and Watchdog.Stop then Watchdog.Stop() end
+    Store.ResetWriteQueue()
     for _, name in ipairs(globals) do _G[name] = self.saved[name] end
 end
 
@@ -166,7 +168,16 @@ function TestMainTiming:reloadWithPlayer(trackingId, db)
         end,
     }
     dofile(mainPath)
-    self.events:Push("Logic", { logicTick = 1 })
+    -- Disk migration and the bucket loader finish across later ticks.
+    local ticks = 0
+    while Store.DiskMigrationBusy() and ticks < 16 do
+        ticks = ticks + 1
+        self.events:Push("Logic", { logicTick = ticks })
+    end
+    ticks = ticks + 1
+    self.events:Push("Logic", { logicTick = ticks })
+    ticks = ticks + 1
+    self.events:Push("Logic", { logicTick = ticks })
     self.runtime = Watchdog.editor.runtime
 end
 

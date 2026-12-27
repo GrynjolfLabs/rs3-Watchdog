@@ -9,6 +9,7 @@ local Text = require("src/text")
 local WatchdogMigrations = require("src/watchdog_migrations")
 local Compress = require("src/compress")
 local DocIntegers = require("src/doc_integers")
+local Store = require("src/store")
 
 local Presets = {}
 
@@ -27,7 +28,7 @@ local DOC_VERSION = 1
 local INDEX_KEY = "scope_presets"
 local INDEX_VERSION = DocIntegers.index
 local PAYLOAD_VERSION = DocIntegers.snapshot
--- PersistentDB leaves the previous bytes when the stored token is longer than this.
+-- The database leaves the previous bytes when the stored token is longer than this.
 local TOKEN_CAP = 131070
 local onSaveFailed
 local onLoadFailed
@@ -74,10 +75,11 @@ local function report(message)
     end
 end
 
---- Drops the index refusal when PersistentDB changes.
+--- Drops the index refusal when the database object changes.
 local function bindDb()
-    if boundDb ~= PersistentDB then
-        boundDb = PersistentDB
+    local identity = Store.DatabaseIdentity()
+    if boundDb ~= identity then
+        boundDb = identity
         indexBlocked = false
         reportedUnreadable = false
     end
@@ -88,9 +90,7 @@ end
 ---@return string|nil text
 ---@return any err
 local function readString(key)
-    local text
-    local got, err = pcall(function() text = PersistentDB:GetString(key) end)
-    return got, text, err
+    return Store.ReadString(key)
 end
 
 ---@param id integer
@@ -325,10 +325,7 @@ local function loadIndex(text)
     -- marks must not sit next to it.
     local function rollbackFailedPayload()
         local function writeBack(key, text)
-            local ok, stored = pcall(function()
-                return PersistentDB:SetString(key, text)
-            end)
-            return ok and stored == true
+            return Store.WriteString(key, text)
         end
         if not writeBack(INDEX_KEY, indexBefore) then return end
         local restoredKeys = {}
@@ -355,7 +352,7 @@ local function loadIndex(text)
             end
         end
     end
-    if payloadFailed and type(indexBefore) == "string" and PersistentDB ~= nil then
+    if payloadFailed and type(indexBefore) == "string" and Store.HasDatabase() then
         rollbackFailedPayload()
     end
     return doc
@@ -368,7 +365,7 @@ end
 ---@return string|nil err
 function Presets.Load()
     bindDb()
-    if PersistentDB == nil then return Presets.Empty(), nil end
+    if not Store.HasDatabase() then return Presets.Empty(), nil end
     local got, text, getErr = readString(INDEX_KEY)
     if not got then
         blockIndex("presets document unreadable, left on disk - " .. tostring(getErr))
@@ -446,18 +443,17 @@ end
 ---@return boolean
 ---@return "size"|"failed"|nil reason
 function putToken(key, payload)
-    if PersistentDB == nil then return false, "failed" end
+    if not Store.HasDatabase() then return false, "failed" end
     bindDb()
     local token, reason = encodeToken(payload)
     if token == nil then return false, reason or "failed" end
-    local ok, stored = pcall(function() return PersistentDB:SetString(key, token) end)
-    if not ok or stored ~= true then return false, "failed" end
+    if not Store.WriteString(key, token) then return false, "failed" end
     return true
 end
 
 ---@return boolean
 local function indexIsPresent()
-    if PersistentDB == nil then return false end
+    if not Store.HasDatabase() then return false end
     local got, text = readString(INDEX_KEY)
     return got and type(text) == "string" and text ~= ""
 end
@@ -550,11 +546,8 @@ local function commitDelete(doc, removedId)
     if not ok then
         return failSave("failed to save presets document - " .. tostring(reason), reason)
     end
-    if hadIndex and PersistentDB ~= nil then
-        local deletedOk, deleted = pcall(function()
-            return PersistentDB:Delete(payloadKey(removedId))
-        end)
-        if not deletedOk or deleted ~= true then
+    if hadIndex and Store.HasDatabase() then
+        if not Store.DeleteString(payloadKey(removedId)) then
             report("failed to delete preset key '" .. payloadKey(removedId) .. "'")
         end
     end
@@ -580,7 +573,7 @@ end
 ---@return { reason: "size"|"failed", name: string|nil }|nil
 function Presets.Migrate()
     bindDb()
-    if PersistentDB == nil then return nil end
+    if not Store.HasDatabase() then return nil end
     local got, text = readString(INDEX_KEY)
     if not got or (type(text) == "string" and text ~= "") then
         return nil
@@ -607,6 +600,70 @@ function Presets.Migrate()
         return { reason = reason or "failed" }
     end
     return nil
+end
+
+-- True when the index is absent and a non-empty legacy library is on disk.
+-- The bytes are not decoded here.
+---@return boolean
+function Presets.NeedsLegacyCopy()
+    bindDb()
+    if not Store.HasDatabase() then return false end
+    local got, text = readString(INDEX_KEY)
+    if not got or (type(text) == "string" and text ~= "") then
+        return false
+    end
+    local legacyGot, legacy = readString(DB_KEY)
+    return legacyGot and type(legacy) == "string" and legacy ~= ""
+end
+
+-- JSON only. Graphs and Layout stay as they sit. Deserialize waits for the
+-- first library load after the copy batch.
+---@return Watchdog.PresetDoc|nil doc
+---@return "unreadable"|"timeout"|nil problem
+function Presets.DecodeLegacyCopy()
+    bindDb()
+    local got, text, getErr = readString(DB_KEY)
+    if not got then
+        report("presets document unreadable, left on disk - " .. tostring(getErr))
+        return nil, "timeout"
+    end
+    if type(text) ~= "string" or text == "" then
+        return nil, "unreadable"
+    end
+    local c = codec()
+    if c == nil then
+        report("presets document unreadable, left on disk - no JSON codec")
+        return nil, "unreadable"
+    end
+    local ok, doc = pcall(function() return c.decode(text) end)
+    if not ok then
+        report("presets document unreadable, left on disk - " .. tostring(doc))
+        return nil, "timeout"
+    end
+    if type(doc) ~= "table" or doc.version ~= DOC_VERSION or type(doc.presets) ~= "table" then
+        report("presets document unreadable, left on disk - " .. tostring(doc))
+        return nil, "unreadable"
+    end
+    for _, preset in ipairs(doc.presets) do
+        if type(preset) == "table" and type(preset.name) == "string" then
+            preset.name = strippedName(preset.name)
+        end
+    end
+    return doc, nil
+end
+
+---@param preset Watchdog.Preset
+---@return boolean
+---@return "size"|"failed"|nil reason
+function Presets.WriteCopiedPayload(preset)
+    return putPayload(preset)
+end
+
+---@param doc Watchdog.PresetDoc
+---@return boolean
+---@return "size"|"failed"|nil reason
+function Presets.WriteCopiedIndex(doc)
+    return putIndex(doc)
 end
 
 ---@param nodeId integer

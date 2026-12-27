@@ -117,6 +117,7 @@ function TestScopeEdits:setUp()
 end
 
 function TestScopeEdits:tearDown()
+    Store.ResetWriteQueue()
     PersistentDB = self.savedPersistentDB
     LibNodeGraph = self.savedLibNodeGraph
 end
@@ -1339,6 +1340,46 @@ function TestScopeEdits:testBudgetSpreadsBulkDeleteAcrossPumps()
     luaunit.assertNil(PersistentDB:GetString("scope_global_alert_" .. c))
 end
 
+-- Scope edits no longer keep a private write queue. A large import lands on
+-- the Store queue, and pumping that queue is what puts the new keys on disk.
+function TestScopeEdits:testLargeImportEnqueuesOnTheStoreWriteQueue()
+    local a = self:seedAlert("A", true)
+    local b = self:seedAlert("B", true)
+    local c = self:seedAlert("C", true)
+    self:splitGlobal()
+    local _, exported, text = self.edits:ExportEntries("global", { a, b, c })
+    luaunit.assertEquals(exported, true)
+    self.edits:EnableBudget()
+    local writes = 0
+    local inner = PersistentDB.SetString
+    function PersistentDB:SetString(key, value)
+        writes = writes + 1
+        return inner(self, key, value)
+    end
+
+    local _, imported, report = self.edits:ImportJson("global", text)
+
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(report.pending, true)
+    luaunit.assertEquals(writes, 0)
+    luaunit.assertTrue(Store.WriteBusy())
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
+
+    local pumps = 0
+    while Store.WriteBusy() and pumps < 8 do
+        local at = writes
+        Store.PumpWrites()
+        if writes > at then
+            luaunit.assertTrue((writes - at) <= Store.WRITES_PER_TICK)
+        end
+        pumps = pumps + 1
+    end
+
+    luaunit.assertFalse(Store.WriteBusy())
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 6)
+    luaunit.assertTrue(pumps >= 2)
+end
+
 function TestScopeEdits:testOpeningAnAlertAndClosingItWritesNothing()
     local id, graph = self:seedAlert("Horn", true)
     self:splitGlobal()
@@ -1353,6 +1394,77 @@ function TestScopeEdits:testOpeningAnAlertAndClosingItWritesNothing()
     luaunit.assertEquals(loaded.entries[1].id, id)
     luaunit.assertEquals(loaded.entries[1].graph.nodes[1].type, "fixture.trigger")
     luaunit.assertEquals(#loaded.entries[1].graph.nodes, 1)
+end
+
+-- Enable writes the tree. While an import is still draining, that tree already
+-- names alerts whose keys are not on disk yet. The write has to wait.
+function TestScopeEdits:testToggleEnabledDuringAQueuedImportDoesNotWriteTheTreeEarly()
+    local a = self:seedAlert("A", true)
+    local b = self:seedAlert("B", true)
+    local c = self:seedAlert("C", true)
+    self:splitGlobal()
+    local _, exported, text = self.edits:ExportEntries("global", { a, b, c })
+    luaunit.assertEquals(exported, true)
+    self.edits:EnableBudget()
+    local _, imported, report = self.edits:ImportJson("global", text)
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(report.pending, true)
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
+
+    self.edits:ToggleEnabled("global", a)
+
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 3)
+    luaunit.assertEquals(Store.FindById(self.doc, a).enabled, false)
+
+    local pumps = 0
+    while Store.WriteBusy() and pumps < 8 do
+        Store.PumpWrites()
+        pumps = pumps + 1
+    end
+
+    luaunit.assertFalse(Store.WriteBusy())
+    local loaded = Store.LoadScope("global")
+    luaunit.assertEquals(#loaded.entries, 6)
+    luaunit.assertEquals(loaded.entries[1].enabled, false)
+    for _, entry in ipairs(loaded.entries) do
+        luaunit.assertNotNil(PersistentDB:GetString("scope_global_alert_" .. entry.id))
+    end
+end
+
+-- Autosave waits while a batch owns the disk. It must not join that batch, or
+-- a failed rewrite would drop the rest of the import.
+function TestScopeEdits:testAutosaveDuringAQueuedImportWaitsAndDoesNotAbortTheBatch()
+    local id, graph = self:seedAlert("Horn", true)
+    local b = self:seedAlert("B", true)
+    local c = self:seedAlert("C", true)
+    self:splitGlobal()
+    local _, exported, text = self.edits:ExportEntries("global", { id, b, c })
+    luaunit.assertEquals(exported, true)
+    self.edits:EnableBudget()
+    self.edits:NoteSaved("global")
+    local _, imported, report = self.edits:ImportJson("global", text)
+    luaunit.assertEquals(imported, true)
+    luaunit.assertEquals(report.pending, true)
+    local queuedBefore = select(2, Store.WriteProgress())
+
+    local nodeId = graph:AddNode("fixture.trigger")
+    self.edits:Autosave("global", id, graph, { [nodeId] = { x = 8, y = 9 } })
+
+    luaunit.assertEquals(select(2, Store.WriteProgress()), queuedBefore)
+    luaunit.assertEquals(#Store.LoadScope("global").entries[1].graph.nodes, 1)
+
+    local pumps = 0
+    while Store.WriteBusy() and pumps < 8 do
+        Store.PumpWrites()
+        pumps = pumps + 1
+    end
+
+    luaunit.assertFalse(Store.WriteBusy())
+    luaunit.assertEquals(#Store.LoadScope("global").entries, 6)
+    luaunit.assertEquals(#Store.LoadScope("global").entries[1].graph.nodes, 1)
+
+    self.edits:Autosave("global", id, graph, { [nodeId] = { x = 8, y = 9 } })
+    luaunit.assertEquals(#Store.LoadScope("global").entries[1].graph.nodes, 2)
 end
 
 return TestScopeEdits
